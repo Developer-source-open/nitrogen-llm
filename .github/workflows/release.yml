@@ -69,10 +69,15 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Build frontend
+        run: trunk build --release
+        working-directory: crates/app/ui
+
       - name: Build and publish installers
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NITROGEN_SKIP_UI_BUILD: "1"
         with:
           projectPath: crates/app
           tauriScript: cargo tauri
