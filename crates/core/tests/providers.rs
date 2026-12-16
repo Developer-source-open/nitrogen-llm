@@ -104,6 +104,7 @@ fn request(text: &str) -> ChatRequest {
             ChatMessage::new(Role::User, text),
         ],
         sampling: Sampling::default(),
+        tools: Vec::new(),
     }
 }
 

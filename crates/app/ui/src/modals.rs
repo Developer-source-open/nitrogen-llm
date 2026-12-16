@@ -1,9 +1,9 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nitrogen_types::{HfModelSummary, HfResolution, Target, ThemePref};
+use nitrogen_types::{HfModelSummary, HfResolution, Skill, Target, ThemePref};
 use serde_json::json;
 
-use crate::api::ImportResult;
+use crate::api::{ComposioStatusDto, ComposioToolkitDto, ConnectLinkDto, ImportResult};
 use crate::bridge::{self, call};
 use crate::icons::*;
 use crate::state::*;
@@ -20,6 +20,9 @@ pub fn ModalHost() -> impl IntoView {
             Modal::Hf => view! { <HfModal/> }.into_any(),
             Modal::Import => view! { <ImportModal/> }.into_any(),
             Modal::Settings => view! { <SettingsModal/> }.into_any(),
+            Modal::Agent => view! { <AgentModal/> }.into_any(),
+            Modal::Skills => view! { <SkillsModal/> }.into_any(),
+            Modal::Integrations => view! { <IntegrationsModal/> }.into_any(),
         };
         view! {
             <div class="modal-backdrop" on:click=move |_| ctx.modal.set(Modal::None)>
@@ -52,6 +55,9 @@ enum PaletteAction {
     Hf,
     Import,
     Settings,
+    Agent,
+    Skills,
+    Integrations,
     Theme(ThemePref),
     Stop,
     Retry,
@@ -126,6 +132,27 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
             action: PaletteAction::Import,
         });
     }
+    items.push(PaletteItem {
+        group: "Agent",
+        label: "Agent settings…".to_string(),
+        hint: if settings.agent_enabled { "on · cloud model + local tools".to_string() } else { "off · workspace, file writes".to_string() },
+        icon: "terminal",
+        action: PaletteAction::Agent,
+    });
+    items.push(PaletteItem {
+        group: "Agent",
+        label: "Skills…".to_string(),
+        hint: format!("{} enabled", settings.enabled_skills.len()),
+        icon: "book",
+        action: PaletteAction::Skills,
+    });
+    items.push(PaletteItem {
+        group: "Agent",
+        label: "Integrations…".to_string(),
+        hint: if settings.composio_enabled { "Composio on".to_string() } else { "Composio · bring your own key".to_string() },
+        icon: "link",
+        action: PaletteAction::Integrations,
+    });
     items.push(PaletteItem {
         group: "App",
         label: "Open settings".to_string(),
@@ -212,6 +239,9 @@ fn run_palette_action(ctx: AppCtx, action: PaletteAction) {
         PaletteAction::Hf => ctx.modal.set(Modal::Hf),
         PaletteAction::Import => open_import(ctx, None, 0),
         PaletteAction::Settings => ctx.modal.set(Modal::Settings),
+        PaletteAction::Agent => ctx.modal.set(Modal::Agent),
+        PaletteAction::Skills => ctx.modal.set(Modal::Skills),
+        PaletteAction::Integrations => ctx.modal.set(Modal::Integrations),
         PaletteAction::Theme(theme) => {
             ctx.modal.set(Modal::None);
             set_theme(ctx, theme);
@@ -980,6 +1010,757 @@ fn ImportModal() -> impl IntoView {
                         <Icon name="check" size=14/>
                         <span>{move || if ctx.import_busy.get() { "Validating…" } else { "Validate and register" }}</span>
                     </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+// ---------------------------------------------------------------- Agent
+
+#[component]
+fn AgentModal() -> impl IntoView {
+    let ctx = expect_context::<AppCtx>();
+    let workspace = RwSignal::new(ctx.settings.get_untracked().agent_workspace.unwrap_or_default());
+    let toggle_agent = move |_| {
+        if ctx.streaming.get_untracked() {
+            return;
+        }
+        if ctx.settings.get_untracked().target.is_local() {
+            show_notice(ctx, "Agent mode needs a cloud model. Switch to Auto route or a cloud model first.");
+            return;
+        }
+        let next = !ctx.settings.get_untracked().agent_enabled;
+        ctx.settings.update(|s| s.agent_enabled = next);
+        save_settings_now(ctx);
+    };
+    let update_workspace = move |ev| {
+        let raw = event_target_value(&ev);
+        workspace.set(raw.clone());
+        let value = raw.trim().to_string();
+        ctx.settings.update(|s| s.agent_workspace = if value.is_empty() { None } else { Some(value) });
+        persist_settings(ctx);
+    };
+    let save_workspace = move |_| {
+        let value = workspace.get_untracked().trim().to_string();
+        workspace.set(value.clone());
+        ctx.settings.update(|s| s.agent_workspace = if value.is_empty() { None } else { Some(value) });
+        save_settings_now(ctx);
+    };
+    let toggle_writes = move |_| {
+        if ctx.streaming.get_untracked() {
+            return;
+        }
+        let next = !ctx.settings.get_untracked().agent_allow_writes;
+        ctx.settings.update(|s| s.agent_allow_writes = next);
+        save_settings_now(ctx);
+    };
+    let toggle_external = move |_| {
+        if ctx.streaming.get_untracked() {
+            return;
+        }
+        let next = !ctx.settings.get_untracked().agent_allow_external_actions;
+        ctx.settings.update(|s| s.agent_allow_external_actions = next);
+        save_settings_now(ctx);
+    };
+    view! {
+        <div class="modal" role="dialog" aria-modal="true" aria-label="Agent settings" on:click=|ev| ev.stop_propagation()>
+            <div class="modal-head">
+                <h1 class="modal-title">"Agent"</h1>
+                <button class="icon-btn" aria-label="Close agent settings" on:click=move |_| close_modal(ctx)>
+                    <Icon name="close" size=16/>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-lede">"Agent mode runs a cloud model that can use tools on this computer inside a workspace you choose, plus skills and Composio integrations. It never downloads a model; local models stay plain chat without tools."
+                </p>
+                <section class="settings-section">
+                    <div class="switch-row">
+                        <span class="switch-label">"Enable Agent mode"</span>
+                        <button
+                            class="switch"
+                            role="switch"
+                            aria-label="Enable Agent mode"
+                            aria-checked=move || if ctx.settings.get().agent_enabled { "true" } else { "false" }
+                            disabled=move || ctx.streaming.get() || ctx.settings.get().target.is_local()
+                            on:click=toggle_agent
+                        >
+                            <span class="knob"></span>
+                        </button>
+                    </div>
+                    {move || ctx.settings.get().target.is_local().then(|| view! {
+                        <p class="form-error">"Agent mode needs a cloud model. Switch to Auto route or a cloud model in the model picker first. Local models cannot run agent tools."</p>
+                    })}
+                    <p class="form-help">"Cloud model, local tools. The model provider sees your prompt and the tool results it needs; file tools only reach inside the workspace folder below."</p>
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Workspace folder"</h2>
+                    <div class="field">
+                        <label class="field-label" for="agent-workspace">"Folder path on this computer"</label>
+                        <input
+                            id="agent-workspace"
+                            class="text-input"
+                            type="text"
+                            spellcheck="false"
+                            autocomplete="off"
+                            placeholder="/path/to/your/project"
+                            prop:value=move || workspace.get()
+                            on:input=update_workspace
+                            on:change=save_workspace
+                        />
+                    </div>
+                    <p class="form-help">"Leave empty to run the agent without file tools. Paths are relative to this folder; absolute paths, .. escapes and symlinks that leave the folder are refused. Nitrogen's own app data folder is always blocked. The folder must already exist."</p>
+                    <div class="switch-row" style="margin-top:12px">
+                        <span class="switch-label">"Allow file writes"</span>
+                        <button
+                            class="switch"
+                            role="switch"
+                            aria-label="Allow the agent to write files in the workspace"
+                            aria-checked=move || if ctx.settings.get().agent_allow_writes { "true" } else { "false" }
+                            disabled=move || ctx.streaming.get()
+                            on:click=toggle_writes
+                        >
+                            <span class="knob"></span>
+                        </button>
+                    </div>
+                    <p class="form-help">"Off by default. When off, the agent can list and read files but cannot create or overwrite them. When on, writes stay inside the workspace and overwrite existing files."
+                    </p>
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Integrations"</h2>
+                    <div class="switch-row">
+                        <span class="switch-label">"Allow external actions"</span>
+                        <button
+                            class="switch"
+                            role="switch"
+                            aria-label="Allow the agent to run Composio tools that change external data"
+                            aria-checked=move || if ctx.settings.get().agent_allow_external_actions { "true" } else { "false" }
+                            disabled=move || ctx.streaming.get()
+                            on:click=toggle_external
+                        >
+                            <span class="knob"></span>
+                        </button>
+                    </div>
+                    <p class="form-help">"Off by default. When off, only Composio tools that look read-only (get, list, search, fetch) can run. When on, the agent can send, create, update or delete data in connected accounts. This does not change local file writes."
+                    </p>
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"What the agent can use"</h2>
+                    {move || {
+                        let settings = ctx.settings.get();
+                        let has_ws = settings.agent_workspace.as_deref().map(|w| !w.trim().is_empty()).unwrap_or(false);
+                        let mut tools: Vec<&str> = Vec::new();
+                        if has_ws {
+                            tools.push("list_files");
+                            tools.push("read_file");
+                            if settings.agent_allow_writes {
+                                tools.push("write_file");
+                            }
+                        }
+                        if settings.composio_enabled && !settings.composio_toolkits.is_empty() {
+                            tools.push("composio_search_tools");
+                            tools.push("composio_execute_tool");
+                        }
+                        let tool_line = if tools.is_empty() {
+                            "No tools are available yet. Set a workspace folder for file tools, or enable Composio integrations.".to_string()
+                        } else {
+                            format!("Tools offered to the model: {}.", tools.join(", "))
+                        };
+                        view! {
+                            <p class="detail-note">{tool_line}</p>
+                            <p class="form-help">{format!("Enabled skills: {}. Enabled Composio toolkits: {}. External actions: {}.", settings.enabled_skills.len(), settings.composio_toolkits.len(), if settings.agent_allow_external_actions { "on" } else { "off (read-only tools only)" })}</p>
+                        }
+                    }}
+                    <p class="form-help" style="margin-top:8px">"The agent can run up to 12 model rounds per message; the last round has no tools so it must answer. Tool results are sent back to the cloud model. Tool steps are saved with the reply; intermediate tool messages are not kept in chat history."
+                    </p>
+                </section>
+
+                <div class="modal-actions">
+                    <button class="btn btn-primary" on:click=move |_| close_modal(ctx)>"Done"</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+// ---------------------------------------------------------------- Skills
+
+#[component]
+fn SkillsModal() -> impl IntoView {
+    let ctx = expect_context::<AppCtx>();
+    let skills = RwSignal::new(Vec::<Skill>::new());
+    let loading = RwSignal::new(true);
+    let error = RwSignal::new(None::<String>);
+    let name = RwSignal::new(String::new());
+    let description = RwSignal::new(String::new());
+    let instructions = RwSignal::new(String::new());
+    let saving = RwSignal::new(false);
+    let deleting = RwSignal::new(None::<String>);
+
+    let reload = move || {
+        loading.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match call::<Vec<Skill>>("list_skills", json!({})).await {
+                Ok(list) => skills.set(list),
+                Err(err) => error.set(Some(err)),
+            }
+            loading.set(false);
+        });
+    };
+    Effect::new(move |_| reload());
+
+    let toggle_skill = move |id: String, on: bool| {
+        ctx.settings.update(|s| {
+            if on {
+                if !s.enabled_skills.contains(&id) {
+                    s.enabled_skills.push(id.clone());
+                }
+            } else {
+                s.enabled_skills.retain(|skill| skill != &id);
+            }
+        });
+        save_settings_now(ctx);
+    };
+    let create_skill = move |_| {
+        if saving.get_untracked() {
+            return;
+        }
+        let n = name.get_untracked().trim().to_string();
+        let d = description.get_untracked().trim().to_string();
+        let ins = instructions.get_untracked().trim().to_string();
+        if n.is_empty() || ins.is_empty() {
+            error.set(Some("A skill needs a name and instructions.".to_string()));
+            return;
+        }
+        saving.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match call::<Vec<Skill>>("save_skill", json!({ "name": n, "description": d, "instructions": ins })).await {
+                Ok(list) => {
+                    skills.set(list);
+                    name.set(String::new());
+                    description.set(String::new());
+                    instructions.set(String::new());
+                    saving.set(false);
+                    show_notice(ctx, "Skill saved. Turn it on to add it to agent prompts.");
+                }
+                Err(err) => {
+                    error.set(Some(err));
+                    saving.set(false);
+                }
+            }
+        });
+    };
+    let delete_skill = move |id: String| {
+        error.set(None);
+        spawn_local(async move {
+            match call::<Vec<Skill>>("delete_skill", json!({ "id": id })).await {
+                Ok(list) => {
+                    skills.set(list);
+                    ctx.settings.update(|s| s.enabled_skills.retain(|skill| skill != &id));
+                    save_settings_now(ctx);
+                    deleting.set(None);
+                    show_notice(ctx, "Skill deleted.");
+                }
+                Err(err) => {
+                    deleting.set(None);
+                    error.set(Some(err));
+                }
+            }
+        });
+    };
+
+    view! {
+        <div class="modal" role="dialog" aria-modal="true" aria-label="Skills" on:click=|ev| ev.stop_propagation()>
+            <div class="modal-head">
+                <h1 class="modal-title">"Skills"</h1>
+                <button class="icon-btn" aria-label="Close skills" on:click=move |_| close_modal(ctx)>
+                    <Icon name="close" size=16/>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-lede">"Skills are SKILL.md-compatible instruction sets stored in your app data folder. Enabled skills are added to the agent system prompt when Agent mode is on. They do not run code or download models."
+                </p>
+                <p class="modal-note">
+                    <Icon name="warning" size=13/>
+                    <span>"Only enable skills you trust: their text becomes part of the model's instructions. Bundled starter skills can be turned off but not deleted."</span>
+                </p>
+                {move || error.get().map(|err| view! { <p class="form-error">{err}</p> })}
+                {move || {
+                    if loading.get() {
+                        return view! { <div class="pick-loading"><span class="pulse-dot"></span>"Loading skills…"</div> }.into_any();
+                    }
+                    let list = skills.get();
+                    if list.is_empty() {
+                        return view! { <p class="form-help">"No skills found. Create one below."</p> }.into_any();
+                    }
+                    let enabled = ctx.settings.get().enabled_skills;
+                    let rows = list.into_iter().map(|skill| {
+                        let on = enabled.contains(&skill.id);
+                        let id_toggle = skill.id.clone();
+                        let id_delete = skill.id.clone();
+                        let id_confirm = skill.id.clone();
+                        let confirming = deleting.get().as_deref() == Some(skill.id.as_str());
+                        let builtin = skill.builtin;
+                        view! {
+                            <div class="pick-row skill-row">
+                                <div class="skill-text">
+                                    <div class="pick-main pick-name">{skill.name.clone()}</div>
+                                    <div class="skill-desc">{skill.description.clone()}</div>
+                                    <div class="skill-meta">{format!("{} · {}", skill.id, if builtin { "bundled" } else { "custom" })}</div>
+                                </div>
+                                <div class="skill-actions">
+                                    {(!builtin).then(|| {
+                                        if confirming {
+                                            view! {
+                                                <span class="confirm-btns">
+                                                    <button class="link-danger" on:click=move |_| delete_skill(id_delete.clone())>"Delete"</button>
+                                                    <button class="link-quiet" on:click=move |_| deleting.set(None)>"Keep"</button>
+                                                </span>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <button class="row-action" aria-label=format!("Delete skill {}", skill.name) title="Delete skill" on:click=move |_| deleting.set(Some(id_confirm.clone()))>
+                                                    <Icon name="trash" size=14/>
+                                                </button>
+                                            }.into_any()
+                                        }
+                                    })}
+                                    <button
+                                        class="switch"
+                                        role="switch"
+                                        aria-label=format!("Enable skill {}", skill.name)
+                                        aria-checked=if on { "true" } else { "false" }
+                                        on:click=move |_| toggle_skill(id_toggle.clone(), !on)
+                                    >
+                                        <span class="knob"></span>
+                                    </button>
+                                </div>
+                            </div>
+                        }.into_any()
+                    }).collect_view();
+                    view! { <div class="pick-list">{rows}</div> }.into_any()
+                }}
+
+                <section class="settings-section" style="margin-top:16px">
+                    <h2 class="detail-label">"New skill"</h2>
+                    <div class="field">
+                        <label class="field-label" for="skill-name">"Name"</label>
+                        <input id="skill-name" class="text-input" type="text" placeholder="Release checklist" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="skill-description">"Description (when to use it)"</label>
+                        <input id="skill-description" class="text-input" type="text" placeholder="Use when preparing a release or changelog." prop:value=move || description.get() on:input=move |ev| description.set(event_target_value(&ev))/>
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="skill-instructions">"Instructions"</label>
+                        <textarea id="skill-instructions" class="textarea-input" rows="6" placeholder="Step-by-step guidance the agent should follow…" prop:value=move || instructions.get() on:input=move |ev| instructions.set(event_target_value(&ev))></textarea>
+                    </div>
+                    <p class="form-help">"Saved as SKILL.md in your app data folder with name, description and instructions. Up to 100 skills; each instruction set is capped at 32,000 characters."</p>
+                    <div class="modal-actions">
+                        <button class="btn btn-primary" disabled=move || saving.get() on:click=create_skill>{move || if saving.get() { "Saving…" } else { "Save skill" }}</button>
+                    </div>
+                </section>
+
+                <div class="modal-actions">
+                    <button class="btn" on:click=move |_| close_modal(ctx)>"Done"</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+// ---------------------------------------------------------------- Integrations
+
+#[component]
+fn IntegrationsModal() -> impl IntoView {
+    let ctx = expect_context::<AppCtx>();
+    let status = RwSignal::new(None::<ComposioStatusDto>);
+    let loading = RwSignal::new(true);
+    let key_input = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let toolkits = RwSignal::new(Vec::<ComposioToolkitDto>::new());
+    let toolkit_query = RwSignal::new(String::new());
+    let toolkits_loading = RwSignal::new(false);
+    let toolkits_error = RwSignal::new(None::<String>);
+    let connect_link = RwSignal::new(None::<ConnectLinkDto>);
+    let connect_busy = RwSignal::new(None::<String>);
+    let connect_error = RwSignal::new(None::<String>);
+
+    let load_toolkits = move |q: String| {
+        toolkits_loading.set(true);
+        toolkits_error.set(None);
+        let query = if q.trim().is_empty() { None } else { Some(q.trim().to_string()) };
+        spawn_local(async move {
+            match call::<Vec<ComposioToolkitDto>>("composio_toolkits", json!({ "query": query })).await {
+                Ok(list) => toolkits.set(list),
+                Err(err) => toolkits_error.set(Some(err)),
+            }
+            toolkits_loading.set(false);
+        });
+    };
+    let refresh_status = move |load_list: bool| {
+        loading.set(true);
+        spawn_local(async move {
+            match call::<ComposioStatusDto>("composio_status", json!({})).await {
+                Ok(st) => {
+                    let has_key = st.has_key;
+                    status.set(Some(st));
+                    loading.set(false);
+                    if has_key && load_list {
+                        load_toolkits(String::new());
+                    }
+                }
+                Err(err) => {
+                    error.set(Some(err));
+                    loading.set(false);
+                }
+            }
+        });
+    };
+    Effect::new(move |_| refresh_status(true));
+
+    let save_key = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let key = key_input.get_untracked().trim().to_string();
+        if key.is_empty() {
+            error.set(Some("Paste your Composio API key first.".to_string()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match call::<ComposioStatusDto>("save_composio_key", json!({ "key": key })).await {
+                Ok(st) => {
+                    key_input.set(String::new());
+                    let has_key = st.has_key;
+                    status.set(Some(st));
+                    busy.set(false);
+                    ctx.settings.update(|s| s.composio_enabled = true);
+                    save_settings_now(ctx);
+                    if has_key {
+                        load_toolkits(String::new());
+                    }
+                    show_notice(ctx, "Composio key verified and saved on this computer.");
+                }
+                Err(err) => {
+                    error.set(Some(err));
+                    busy.set(false);
+                }
+            }
+        });
+    };
+    let clear_key = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match call::<ComposioStatusDto>("clear_composio_key", json!({})).await {
+                Ok(st) => {
+                    status.set(Some(st));
+                    toolkits.set(Vec::new());
+                    connect_link.set(None);
+                    connect_error.set(None);
+                    busy.set(false);
+                    ctx.settings.update(|s| s.composio_enabled = false);
+                    save_settings_now(ctx);
+                    show_notice(ctx, "Composio key removed from this computer.");
+                }
+                Err(err) => {
+                    error.set(Some(err));
+                    busy.set(false);
+                }
+            }
+        });
+    };
+    let toggle_enabled = move |_| {
+        if ctx.streaming.get_untracked() {
+            return;
+        }
+        let next = !ctx.settings.get_untracked().composio_enabled;
+        ctx.settings.update(|s| s.composio_enabled = next);
+        save_settings_now(ctx);
+    };
+    let toggle_toolkit = move |slug: String, on: bool| {
+        ctx.settings.update(|s| {
+            if on {
+                if !s.composio_toolkits.iter().any(|t| t.eq_ignore_ascii_case(&slug)) {
+                    s.composio_toolkits.push(slug.clone());
+                }
+            } else {
+                s.composio_toolkits.retain(|t| !t.eq_ignore_ascii_case(&slug));
+            }
+        });
+        save_settings_now(ctx);
+    };
+    let connect = move |slug: String| {
+        if connect_busy.get_untracked().is_some() {
+            return;
+        }
+        connect_error.set(None);
+        connect_link.set(None);
+        connect_busy.set(Some(slug.clone()));
+        spawn_local(async move {
+            match call::<ConnectLinkDto>("composio_connect", json!({ "toolkit": slug })).await {
+                Ok(link) => {
+                    connect_link.set(Some(link));
+                    connect_busy.set(None);
+                }
+                Err(err) => {
+                    connect_error.set(Some(err));
+                    connect_busy.set(None);
+                }
+            }
+        });
+    };
+    let open_link = move |url: String| {
+        spawn_local(async move {
+            if let Err(err) = call::<()>("open_connect_link", json!({ "url": url })).await {
+                show_notice(ctx, format!("Could not open the connect page: {err}"));
+            }
+        });
+    };
+
+    view! {
+        <div class="modal wide" role="dialog" aria-modal="true" aria-label="Integrations" on:click=|ev| ev.stop_propagation()>
+            <div class="modal-head">
+                <h1 class="modal-title">"Integrations"</h1>
+                <button class="icon-btn" aria-label="Close integrations" on:click=move |_| close_modal(ctx)>
+                    <Icon name="close" size=16/>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-lede">"Connect third-party apps through Composio so the agent can search and run their tools. Nitrogen does not include a Composio key: use your own Composio account and connect each app you want."
+                </p>
+                <p class="modal-note">
+                    <Icon name="warning" size=13/>
+                    <span>"Composio is a third-party service with its own account, pricing and limits. Your key is stored only on this computer; tool calls and connected accounts go through Composio. Only toolkits you enable are offered to the agent."</span>
+                </p>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Composio API key"</h2>
+                    <p class="detail-note">"Create a project API key in the Composio dashboard, then paste it here. Nitrogen checks it with Composio before saving. The key is stored in your app data folder and is never shown again."
+                    </p>
+                    {move || {
+                        if loading.get() {
+                            return view! { <div class="pick-loading"><span class="pulse-dot"></span>"Checking Composio…"</div> }.into_any();
+                        }
+                        let has_key = status.get().map(|s| s.has_key).unwrap_or(false);
+                        if has_key {
+                            view! {
+                                <div class="integration-key-row">
+                                    <span class="endpoint-status">"Key saved on this computer."</span>
+                                    <button class="btn btn-small" disabled=move || busy.get() on:click=move |_| clear_key(())>"Remove key"</button>
+                                </div>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <div class="integration-key-row">
+                                    <input
+                                        class="text-input"
+                                        type="password"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        placeholder="Composio API key"
+                                        aria-label="Composio API key"
+                                        prop:value=move || key_input.get()
+                                        on:input=move |ev| key_input.set(event_target_value(&ev))
+                                        on:keydown=move |ev| {
+                                            if ev.key() == "Enter" {
+                                                ev.prevent_default();
+                                                save_key(());
+                                            }
+                                        }
+                                    />
+                                    <button class="btn btn-primary btn-small" disabled=move || busy.get() on:click=move |_| save_key(())>
+                                        {move || if busy.get() { "Checking…" } else { "Save key" }}
+                                    </button>
+                                </div>
+                            }.into_any()
+                        }
+                    }}
+                    {move || error.get().map(|err| view! { <p class="form-error">{err}</p> })}
+                </section>
+
+                <section class="settings-section">
+                    <div class="switch-row">
+                        <span class="switch-label">"Use Composio in agent mode"</span>
+                        <button
+                            class="switch"
+                            role="switch"
+                            aria-label="Enable Composio integrations for the agent"
+                            aria-checked=move || if ctx.settings.get().composio_enabled { "true" } else { "false" }
+                            disabled=move || ctx.streaming.get() || !status.get().map(|s| s.has_key).unwrap_or(false)
+                            on:click=toggle_enabled
+                        >
+                            <span class="knob"></span>
+                        </button>
+                    </div>
+                    <p class="form-help">"When on, the agent can search and run tools from the toolkits you enable below, using your connected accounts. Agent mode must also be on for chat to use them."
+                    </p>
+                </section>
+
+                <section class="settings-section">
+                    <div class="inst-label-row">
+                        <h2 class="detail-label">"Connected accounts"</h2>
+                        <button class="link-quiet" disabled=move || loading.get() on:click=move |_| refresh_status(true)>"Refresh"</button>
+                    </div>
+                    {move || {
+                        let Some(st) = status.get() else {
+                            return ().into_any();
+                        };
+                        if let Some(err) = st.error {
+                            return view! { <p class="form-error">{err}</p> }.into_any();
+                        }
+                        if st.accounts.is_empty() {
+                            return view! { <p class="form-help">"No connected accounts yet. Connect a toolkit below."</p> }.into_any();
+                        }
+                        let rows = st.accounts.into_iter().map(|account| {
+                            let active = account.status.eq_ignore_ascii_case("ACTIVE");
+                            view! {
+                                <div class="account-row">
+                                    <span class=if active { "status-dot live" } else { "status-dot off" }></span>
+                                    <span class="account-toolkit">{account.toolkit}</span>
+                                    <span class="account-status">{account.status}</span>
+                                    {account.alias.map(|alias| view! { <span class="account-alias">{alias}</span> })}
+                                </div>
+                            }
+                        }).collect_view();
+                        view! { <div class="account-list">{rows}</div> }.into_any()
+                    }}
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Toolkits"</h2>
+                    <p class="form-help">"Search Composio's toolkit catalog, enable the ones the agent may use, and connect your account. Only enabled toolkits are offered to the model."
+                    </p>
+                    <div class="search-row" style="margin-top:10px">
+                        <Icon name="search" size=14/>
+                        <input
+                            class="text-input"
+                            type="search"
+                            placeholder="Search toolkits, e.g. Gmail, GitHub, Slack…"
+                            aria-label="Search Composio toolkits"
+                            prop:value=move || toolkit_query.get()
+                            on:input=move |ev| toolkit_query.set(event_target_value(&ev))
+                            on:keydown=move |ev| {
+                                if ev.key() == "Enter" {
+                                    ev.prevent_default();
+                                    load_toolkits(toolkit_query.get_untracked());
+                                }
+                            }
+                        />
+                        <button class="btn btn-small" disabled=move || toolkits_loading.get() on:click=move |_| load_toolkits(toolkit_query.get_untracked())>"Search"</button>
+                    </div>
+                    {move || {
+                        let has_key = status.get().map(|s| s.has_key).unwrap_or(false);
+                        if !has_key {
+                            return view! { <p class="form-help" style="margin-top:10px">"Save a Composio API key to browse toolkits."</p> }.into_any();
+                        }
+                        if toolkits_loading.get() {
+                            return view! { <div class="pick-loading"><span class="pulse-dot"></span>"Loading toolkits…"</div> }.into_any();
+                        }
+                        if let Some(err) = toolkits_error.get() {
+                            return view! { <p class="form-error">{err}</p> }.into_any();
+                        }
+                        let list = toolkits.get();
+                        if list.is_empty() {
+                            return view! { <p class="form-help" style="margin-top:10px">"No toolkits loaded. Try a search."</p> }.into_any();
+                        }
+                        let enabled = ctx.settings.get().composio_toolkits;
+                        let busy_slug = connect_busy.get();
+                        let any_connecting = busy_slug.is_some();
+                        let rows = list.into_iter().map(|toolkit| {
+                            let slug = toolkit.slug.clone();
+                            let on = enabled.iter().any(|t| t.eq_ignore_ascii_case(&slug));
+                            let slug_toggle = slug.clone();
+                            let slug_connect = slug.clone();
+                            let connecting = busy_slug.as_deref() == Some(slug.as_str());
+                            let desc: String = if toolkit.description.chars().count() > 180 {
+                                let mut short: String = toolkit.description.chars().take(179).collect();
+                                short.push('…');
+                                short
+                            } else {
+                                toolkit.description.clone()
+                            };
+                            let meta = format!("{} tools{}", toolkit.tools_count, if toolkit.no_auth { " · no account needed" } else { "" });
+                            let name = toolkit.name.clone();
+                            view! {
+                                <div class="pick-row toolkit-row">
+                                    <div class="skill-text">
+                                        <div class="pick-main pick-name">{name.clone()} <span class="toolkit-slug">{slug.clone()}</span></div>
+                                        <div class="skill-desc">{desc}</div>
+                                        <div class="skill-meta">{meta}</div>
+                                    </div>
+                                    <div class="skill-actions">
+                                        {(!toolkit.no_auth).then(|| view! {
+                                            <button class="btn btn-small" disabled=connecting || any_connecting on:click=move |_| connect(slug_connect.clone())>
+                                                {if connecting { "Opening…" } else { "Connect" }}
+                                            </button>
+                                        })}
+                                        <button
+                                            class="switch"
+                                            role="switch"
+                                            aria-label=format!("Enable {name} for the agent")
+                                            aria-checked=if on { "true" } else { "false" }
+                                            on:click=move |_| toggle_toolkit(slug_toggle.clone(), !on)
+                                        >
+                                            <span class="knob"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                            }.into_any()
+                        }).collect_view();
+                        view! { <div class="pick-list">{rows}</div> }.into_any()
+                    }}
+                    {move || connect_error.get().map(|err| view! { <p class="form-error">{err}</p> })}
+                    {move || connect_link.get().map(|link| {
+                        let url = link.redirect_url.clone();
+                        let url_copy = url.clone();
+                        let url_open = url.clone();
+                        view! {
+                            <div class="connect-box">
+                                <div class="connect-title">{format!("Connect {} in your browser", link.toolkit)}</div>
+                                <p class="form-help">"Finish the Composio sign-in page, then refresh connected accounts. The link expires at " {link.expires_at.clone()} "."</p>
+                                <div class="endpoint-url-row">
+                                    <code class="endpoint-url">{url.clone()}</code>
+                                    <button
+                                        class="copy-btn"
+                                        on:click=move |_| {
+                                            let text = url_copy.clone();
+                                            spawn_local(async move {
+                                                if bridge::copy_text(&text).await {
+                                                    show_notice(ctx, "Connect link copied.");
+                                                } else {
+                                                    show_notice(ctx, "Could not copy the connect link.");
+                                                }
+                                            });
+                                        }
+                                    >
+                                        <Icon name="copy" size=12/><span>"Copy"</span>
+                                    </button>
+                                </div>
+                                <div class="modal-actions">
+                                    <button class="btn btn-primary btn-small" on:click=move |_| open_link(url_open.clone())>
+                                        <Icon name="link" size=13/><span>"Open connect page"</span>
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                    })}
+                </section>
+
+                <div class="modal-actions">
+                    <button class="btn" on:click=move |_| close_modal(ctx)>"Done"</button>
                 </div>
             </div>
         </div>

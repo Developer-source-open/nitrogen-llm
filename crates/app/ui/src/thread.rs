@@ -104,6 +104,36 @@ fn TopBar() -> impl IntoView {
                     <Icon name="chevron-down" size=13/>
                 </button>
                 <button
+                    class=move || if ctx.settings.get().agent_enabled { "top-icon-btn agent-on" } else { "top-icon-btn" }
+                    disabled=move || ctx.streaming.get()
+                    title=move || if ctx.streaming.get() { "Stop the reply before changing agent settings." } else { "Agent settings: cloud model, workspace tools, file writes" }
+                    aria-label="Agent settings"
+                    on:click=move |_| ctx.modal.set(Modal::Agent)
+                >
+                    <Icon name="terminal" size=15/>
+                    <span class="top-action-label">"Agent"</span>
+                </button>
+                <button
+                    class="top-icon-btn"
+                    disabled=move || ctx.streaming.get()
+                    title=move || if ctx.streaming.get() { "Stop the reply before changing skills." } else { "Skills: reusable instructions for the agent" }
+                    aria-label="Skills"
+                    on:click=move |_| ctx.modal.set(Modal::Skills)
+                >
+                    <Icon name="book" size=15/>
+                    <span class="top-action-label">"Skills"</span>
+                </button>
+                <button
+                    class="top-icon-btn"
+                    disabled=move || ctx.streaming.get()
+                    title=move || if ctx.streaming.get() { "Stop the reply before changing integrations." } else { "Integrations: Composio toolkits" }
+                    aria-label="Integrations"
+                    on:click=move |_| ctx.modal.set(Modal::Integrations)
+                >
+                    <Icon name="link" size=15/>
+                    <span class="top-action-label">"Integrations"</span>
+                </button>
+                <button
                     class="top-icon-btn"
                     disabled=move || ctx.streaming.get()
                     title=move || if ctx.streaming.get() { "Stop the reply before switching models." } else { "Browse the public Hugging Face Hub" }
@@ -138,7 +168,7 @@ fn EmptyState() -> impl IntoView {
             <div class="empty-kicker">"New thread"</div>
             <h1 class="empty-title">"Ask anything. No key, no account."</h1>
             <p class="empty-copy">
-                "Nitrogen sends your message to the first free, keyless route that answers. Nothing here is metered or paywalled, and no account or API key is involved."
+                "Nitrogen sends your message to the first free, keyless route that answers. Nothing here is metered or paywalled, and no account or API key is involved. Turn on Agent to let a cloud model read or edit files in a workspace you choose and use Composio integrations; skills add reusable instructions."
             </p>
             <div class="route-panel">
                 <div class="route-head">
@@ -313,11 +343,44 @@ fn render_turn(
         ().into_any()
     };
 
+    let saved_steps = message.meta.as_ref().map(|meta| meta.tool_steps.clone()).unwrap_or_default();
     view! {
         <article class=if is_live_tail { "turn turn-assistant is-live" } else { "turn turn-assistant" }>
             {header}
+            {(!saved_steps.is_empty()).then(|| render_saved_tool_steps(saved_steps))}
             {body}
         </article>
+    }.into_any()
+}
+
+fn render_saved_tool_steps(steps: Vec<String>) -> AnyView {
+    view! {
+        <div class="tool-trace" aria-label="Tool steps">
+            <div class="tool-trace-head">"Tool steps"</div>
+            {steps.into_iter().map(|step| view! {
+                <div class="tool-step">
+                    <span class="tool-step-dot"></span>
+                    <span class="tool-step-output">{step}</span>
+                </div>
+            }).collect_view()}
+        </div>
+    }.into_any()
+}
+
+fn render_live_tool_steps(steps: &[LiveToolStep]) -> AnyView {
+    if steps.is_empty() {
+        return ().into_any();
+    }
+    view! {
+        <div class="tool-trace live-trace" aria-label="Tool steps">
+            {steps.iter().map(|step| view! {
+                <div class=if step.ok { "tool-step" } else { "tool-step failed" }>
+                    <span class="tool-step-dot"></span>
+                    <span class="tool-step-name">{step.name.clone()}</span>
+                    <span class="tool-step-output">{step.output.clone()}</span>
+                </div>
+            }).collect_view()}
+        </div>
     }.into_any()
 }
 
@@ -434,12 +497,14 @@ fn render_live_placeholder(ctx: AppCtx, live: &Live) -> AnyView {
                     other => other.label().to_string(),
                 }
             };
+            let steps = render_live_tool_steps(&live.tool_steps);
             view! {
                 <div class="live-placeholder" role="status" aria-live="polite">
                     <div class="live-status-line">
                         <span class="pulse-dot"></span>
                         <span>{label}</span>
                     </div>
+                    {steps}
                 </div>
             }.into_any()
         }
@@ -563,7 +628,9 @@ fn Composer() -> impl IntoView {
                     <span class="composer-hint-right">
                         {move || {
                             let settings = ctx.settings.get();
-                            if settings.target.is_local() {
+                            if settings.agent_enabled {
+                                "agent · cloud model + local tools".to_string()
+                            } else if settings.target.is_local() {
                                 format!("runs in-process on {}", ctx.device_name.get())
                             } else {
                                 format!("{} commands", mod_key_hint(ctx, "K"))
@@ -580,7 +647,11 @@ fn composer_placeholder(ctx: AppCtx) -> String {
     if ctx.streaming.get_untracked() {
         return "Reply is streaming. Draft the next message here…".to_string();
     }
-    match &ctx.settings.get_untracked().target {
+    let settings = ctx.settings.get_untracked();
+    if settings.agent_enabled {
+        return "Ask the agent to read, edit or use integrations…".to_string();
+    }
+    match &settings.target {
         Target::Auto => "Message the free cloud pool…".to_string(),
         Target::Cloud { .. } => format!("Message {}…", ctx.target_label()),
         Target::Local { .. } => format!("Message {}…", ctx.target_label()),

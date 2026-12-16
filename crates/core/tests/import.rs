@@ -129,6 +129,7 @@ async fn local_target_streams_after_weights_load() {
     let req = ChatRequest {
         messages: vec![ChatMessage::new(Role::User, "Reply with one short sentence about nitrogen.")],
         sampling: Sampling { temperature: 0.0, top_p: 0.9, max_tokens: 24 },
+        tools: Vec::new(),
     };
     let task = tokio::spawn(async move {
         nitrogen.stream_chat(&Target::Local { model: "builtin".into() }, req, tx, CancellationToken::new()).await

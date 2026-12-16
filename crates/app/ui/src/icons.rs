@@ -80,6 +80,9 @@ pub fn Icon(#[prop(into)] name: String, #[prop(optional)] size: Option<u32>) -> 
             <rect x="2.5" y="6" width="19" height="12"/>
             <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7 14h10"/>
         }.into_any(),
+        "link" => view! {
+            <path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1.2 1.2M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1.2-1.2"/>
+        }.into_any(),
         _ => view! { <circle cx="12" cy="12" r="7"/> }.into_any(),
     };
     view! {

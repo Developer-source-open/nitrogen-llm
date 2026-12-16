@@ -183,6 +183,9 @@ fn parse_messages(values: &[Value]) -> Result<Vec<ChatMessage>, String> {
             .get("role")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("messages[{index}] has no role"))?;
+        if role_raw.eq_ignore_ascii_case("tool") {
+            return Err(format!("messages[{index}].role “tool” is not supported; use system, user or assistant"));
+        }
         let role = Role::parse(role_raw)
             .ok_or_else(|| format!("messages[{index}].role “{role_raw}” is not supported; use system, user or assistant"))?;
         let content = match value.get("content") {
@@ -251,7 +254,7 @@ async fn chat_completions(
         max_tokens: body.max_completion_tokens.or(body.max_tokens).unwrap_or(0),
     }
     .clamped();
-    let request = ChatRequest { messages, sampling };
+    let request = ChatRequest { messages, sampling, tools: Vec::new() };
     let stream = body.stream.unwrap_or(false);
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now_unix();
@@ -290,7 +293,11 @@ async fn chat_completions(
                         "total_tokens": prompt_tokens.map(|p| p.saturating_add(tokens_out)),
                     }));
                 }
-                StreamEvent::Meta { .. } | StreamEvent::Queue { .. } | StreamEvent::Status { .. } => {}
+                StreamEvent::Meta { .. }
+                | StreamEvent::Queue { .. }
+                | StreamEvent::Status { .. }
+                | StreamEvent::ToolCalls { .. }
+                | StreamEvent::Tool { .. } => {}
             }
         }
         match task.await {
@@ -390,7 +397,10 @@ async fn chat_completions(
                     let _ = send_chunk(&sse_tx, "[DONE]".to_string()).await;
                     done_sent = true;
                 }
-                StreamEvent::Queue { .. } | StreamEvent::Status { .. } => {}
+                StreamEvent::Queue { .. }
+                | StreamEvent::Status { .. }
+                | StreamEvent::ToolCalls { .. }
+                | StreamEvent::Tool { .. } => {}
             }
         }
         match task.await {

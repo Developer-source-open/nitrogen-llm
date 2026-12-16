@@ -86,6 +86,8 @@ jobs:
           releaseBody: |
             Prebuilt installers for macOS (Apple Silicon and Intel), Windows x86_64, and Linux (x86_64 and arm64).
 
+            New in 0.3.0: Agent mode runs a cloud model with workspace file tools on your computer, SKILL.md-compatible skills, and optional Composio integrations using your own Composio API key. Agent mode never downloads a model; local models stay plain chat without tools. File writes and Composio external actions are off by default, and Nitrogen's app data folder is blocked from workspace tools.
+
             These builds are unsigned. Nitrogen adds no request limit, usage limit, or history cap of its own. The free cloud providers and local hardware have their own limits. The local engine runs in-process with candle (CPU build).
           releaseDraft: false
           prerelease: false

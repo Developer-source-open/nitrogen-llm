@@ -1,0 +1,943 @@
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::composio::{tool_is_read_only, ComposioClient};
+use crate::error::{CoreError, FailureKind};
+use crate::providers::Provider;
+use crate::types::{
+    ChatError, ChatMessage, ChatRequest, Role, RouteFailure, Skill, StreamEvent, Target, ToolCall, ToolSpec,
+    Usage,
+};
+
+/// Loop guard, not a usage quota: after this many tool rounds the agent must answer without tools.
+pub const MAX_TOOL_ROUNDS: usize = 12;
+const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_READ_LINES: usize = 1000;
+const DEFAULT_READ_LINES: usize = 200;
+const MAX_WRITE_BYTES: usize = 512 * 1024;
+const MAX_LIST_ENTRIES: usize = 200;
+const MAX_SKILL_PROMPT_CHARS: usize = 40_000;
+const MAX_TOOL_CALLS_PER_ROUND: usize = 16;
+
+pub struct AgentOptions {
+    pub workspace: Option<PathBuf>,
+    pub allow_writes: bool,
+    /// When false, Composio tools that may change external data are refused.
+    pub allow_external_actions: bool,
+    /// Nitrogen's own app-data folder; workspace tools must never read or write inside it.
+    pub denied_root: Option<PathBuf>,
+    pub skills: Vec<Skill>,
+    pub composio: Option<Arc<ComposioClient>>,
+    pub composio_toolkits: Vec<String>,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            workspace: None,
+            allow_writes: false,
+            allow_external_actions: false,
+            denied_root: None,
+            skills: Vec::new(),
+            composio: None,
+            composio_toolkits: Vec::new(),
+        }
+    }
+}
+
+fn cancelled_error(attempts: Vec<RouteFailure>) -> ChatError {
+    ChatError { kind: FailureKind::Cancelled, message: "Generation cancelled.".into(), attempts, can_run_local: false }
+}
+
+fn invalid_error(message: impl Into<String>) -> ChatError {
+    ChatError { kind: FailureKind::InvalidInput, message: message.into(), attempts: Vec::new(), can_run_local: false }
+}
+
+async fn emit(tx: &mpsc::Sender<StreamEvent>, cancel: &CancellationToken, event: StreamEvent) -> Result<(), ChatError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error(Vec::new()));
+    }
+    tx.send(event).await.map_err(|_| cancelled_error(Vec::new()))
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+// ---------------------------------------------------------------- tool definitions
+
+fn local_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "list_files".into(),
+            description: "List files and folders inside the agent workspace. Paths are relative to the workspace root; use \".\" or omit path for the root.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative folder path inside the workspace." }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "read_file".into(),
+            description: "Read a UTF-8 text file inside the agent workspace. Returns up to 200 lines by default; pass start_line and end_line (1-based, at most 1000 lines per call) to read another range.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative file path inside the workspace." },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "write_file".into(),
+            description: "Create or overwrite a UTF-8 text file inside the agent workspace. Only works when the user enabled Allow file writes. Parent folders must already exist.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative file path inside the workspace." },
+                    "content": { "type": "string", "description": "Full file contents to write." }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+fn composio_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "composio_search_tools".into(),
+            description: "Search Composio integration tools (for example Gmail, GitHub, Slack or Notion) in the toolkits the user enabled. Returns slugs, descriptions, toolkits, input schemas and whether each tool is read-only. Call this before composio_execute_tool.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "What you want to do, e.g. \"send an email\" or \"list open issues\"." }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "composio_execute_tool".into(),
+            description: "Run one Composio tool using the user's connected account. tool_slug must come from composio_search_tools. arguments is the JSON object matching that tool's input schema. Only call tools from enabled toolkits. Tools that can change external data are refused unless the user enabled Allow external actions in Agent settings; ask the user first if a tool is refused.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tool_slug": { "type": "string", "description": "Composio tool slug, e.g. GMAIL_SEND_EMAIL." },
+                    "arguments": { "type": "object", "description": "Arguments for the tool.", "additionalProperties": true }
+                },
+                "required": ["tool_slug", "arguments"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------- local workspace tools
+
+fn relative_path(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err("Path must be relative to the workspace.".into());
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            _ => return Err("Path cannot leave the workspace.".into()),
+        }
+    }
+    Ok(clean)
+}
+
+fn is_denied(path: &Path, denied: Option<&Path>) -> bool {
+    denied.map(|root| path.starts_with(root)).unwrap_or(false)
+}
+
+fn resolve_existing(root: &Path, raw: &str, denied: Option<&Path>) -> Result<PathBuf, String> {
+    let clean = relative_path(raw)?;
+    let candidate = root.join(&clean);
+    let canonical = std::fs::canonicalize(&candidate).map_err(|_| "Path not found in the workspace.".to_string())?;
+    if !canonical.starts_with(root) {
+        return Err("Path resolves outside the workspace, so it was refused.".into());
+    }
+    if is_denied(&canonical, denied) {
+        return Err("Path is inside Nitrogen's app data folder, which workspace tools cannot access.".into());
+    }
+    Ok(canonical)
+}
+
+fn resolve_for_write(root: &Path, raw: &str, denied: Option<&Path>) -> Result<(PathBuf, String), String> {
+    let clean = relative_path(raw)?;
+    if clean.as_os_str().is_empty() {
+        return Err("Write needs a file path inside the workspace.".into());
+    }
+    let label = clean.to_string_lossy().replace('\\', "/");
+    let candidate = root.join(&clean);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(_) => {
+            // canonicalize also rejects dangling symlinks, which could otherwise point outside the workspace.
+            let canonical = std::fs::canonicalize(&candidate)
+                .map_err(|_| "Path is a broken symlink or cannot be resolved; refusing to write.".to_string())?;
+            if !canonical.starts_with(root) {
+                return Err("Path resolves outside the workspace, so it was refused.".into());
+            }
+            if is_denied(&canonical, denied) {
+                return Err("Path is inside Nitrogen's app data folder, which workspace tools cannot access.".into());
+            }
+            if !canonical.is_file() {
+                return Err("Write target is not a file.".into());
+            }
+            return Ok((canonical, label));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("Cannot inspect that path.".into()),
+    }
+    let parent = candidate.parent().ok_or_else(|| "Write target has no parent folder.".to_string())?;
+    let parent = std::fs::canonicalize(parent).map_err(|_| "Parent folder does not exist in the workspace.".to_string())?;
+    if !parent.starts_with(root) {
+        return Err("Path resolves outside the workspace, so it was refused.".into());
+    }
+    if is_denied(&parent, denied) {
+        return Err("Path is inside Nitrogen's app data folder, which workspace tools cannot access.".into());
+    }
+    let name = clean.file_name().ok_or_else(|| "Write needs a file name.".to_string())?;
+    Ok((parent.join(name), label))
+}
+
+fn list_dir(root: &Path, args: &Value, denied: Option<&Path>) -> Result<(String, String), String> {
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let dir = if rel.trim().is_empty() || rel.trim() == "." {
+        root.to_path_buf()
+    } else {
+        resolve_existing(root, rel, denied)?
+    };
+    if !dir.is_dir() {
+        return Err("That path is not a folder.".into());
+    }
+    let mut entries: Vec<(bool, String, u64)> = Vec::new();
+    let read = std::fs::read_dir(&dir).map_err(|e| format!("Could not list folder: {e}"))?;
+    let mut total = 0usize;
+    for entry in read.flatten() {
+        total += 1;
+        if entries.len() >= MAX_LIST_ENTRIES {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        entries.push((is_dir, name, size));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let mut lines: Vec<String> = entries
+        .iter()
+        .map(|(is_dir, name, size)| if *is_dir { format!("{name}/") } else { format!("{name} ({size} bytes)") })
+        .collect();
+    if total > entries.len() {
+        lines.push(format!("… {} more entries not shown", total - entries.len()));
+    }
+    let shown = entries.len();
+    let body = if lines.is_empty() { "(empty folder)".to_string() } else { lines.join("\n") };
+    Ok((body, format!("Listed {shown} entries in {rel}")))
+}
+
+fn read_file(root: &Path, args: &Value, denied: Option<&Path>) -> Result<(String, String), String> {
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
+    if rel.trim().is_empty() {
+        return Err("read_file needs a path.".into());
+    }
+    let path = resolve_existing(root, rel, denied)?;
+    let meta = std::fs::metadata(&path).map_err(|_| "Could not read that file.".to_string())?;
+    if !meta.is_file() {
+        return Err("That path is not a file.".into());
+    }
+    if meta.len() > MAX_READ_BYTES {
+        return Err(format!(
+            "File is too large to read through the agent tool ({} bytes; maximum {} bytes).",
+            meta.len(),
+            MAX_READ_BYTES
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| "File is not UTF-8 text or could not be read.".to_string())?;
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Ok((String::new(), format!("Read empty file {rel}")));
+    }
+    let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    if start > total {
+        return Err(format!("start_line {start} is past the end of the file ({total} lines)."));
+    }
+    let requested_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
+    let end = match requested_end {
+        Some(end) => end.max(start).min(total).min(start.saturating_add(MAX_READ_LINES - 1)),
+        None => total.min(start.saturating_add(DEFAULT_READ_LINES - 1)),
+    };
+    let body = lines[start - 1..end].join("\n");
+    let header = format!("[lines {start}-{end} of {total}]\n");
+    Ok((format!("{header}{body}"), format!("Read lines {start}-{end} of {total} from {rel}")))
+}
+
+fn write_file(root: &Path, args: &Value, allow_writes: bool, denied: Option<&Path>) -> Result<(String, String), String> {
+    if !allow_writes {
+        return Err("File writes are disabled. Ask the user to turn on Allow file writes in Agent settings.".into());
+    }
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let content = args.get("content").and_then(Value::as_str).ok_or_else(|| "write_file needs string content.".to_string())?;
+    if rel.trim().is_empty() {
+        return Err("write_file needs a path.".into());
+    }
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(format!("Content is too large for one write ({} bytes; maximum {} bytes).", content.len(), MAX_WRITE_BYTES));
+    }
+    let (path, label) = resolve_for_write(root, rel, denied)?;
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("Could not write file: {e}"))?;
+    let n = content.len();
+    Ok((format!("Wrote {n} bytes to {label}."), format!("Wrote {n} bytes to {label}")))
+}
+
+// ---------------------------------------------------------------- tool dispatch
+
+struct ToolContext<'a> {
+    workspace: Option<&'a Path>,
+    allow_writes: bool,
+    denied_root: Option<&'a Path>,
+    options: &'a AgentOptions,
+}
+
+async fn execute_tool(
+    name: &str,
+    arguments: &str,
+    ctx: &ToolContext<'_>,
+    cancel: &CancellationToken,
+) -> (bool, String, String) {
+    let args = if arguments.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(arguments) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => return (false, "Error: tool arguments must be a JSON object.".into(), "Invalid arguments".into()),
+            Err(err) => return (false, format!("Error: tool arguments were not valid JSON: {err}"), "Invalid arguments".into()),
+        }
+    };
+    let result: Result<(bool, String, String), String> = match name {
+        "list_files" => match ctx.workspace {
+            Some(root) => list_dir(root, &args, ctx.denied_root).map(|(body, summary)| (true, body, summary)),
+            None => Err("No workspace is configured. Ask the user to set one in Agent settings.".into()),
+        },
+        "read_file" => match ctx.workspace {
+            Some(root) => read_file(root, &args, ctx.denied_root).map(|(body, summary)| (true, body, summary)),
+            None => Err("No workspace is configured. Ask the user to set one in Agent settings.".into()),
+        },
+        "write_file" => match ctx.workspace {
+            Some(root) => write_file(root, &args, ctx.allow_writes, ctx.denied_root).map(|(body, summary)| (true, body, summary)),
+            None => Err("No workspace is configured. Ask the user to set one in Agent settings.".into()),
+        },
+        "composio_search_tools" => match &ctx.options.composio {
+            Some(client) if !ctx.options.composio_toolkits.is_empty() => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let search = client.search_tools(query, &ctx.options.composio_toolkits);
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => Err("Cancelled.".to_string()),
+                    result = search => result.map_err(|err| format!("Composio search failed: {err}")),
+                };
+                match outcome {
+                    Ok(tools) => {
+                        let count = tools.len();
+                        let rows: Vec<Value> = tools
+                            .into_iter()
+                            .take(10)
+                            .map(|tool| {
+                                json!({
+                                    "tool_slug": tool.slug,
+                                    "name": tool.name,
+                                    "toolkit": tool.toolkit,
+                                    "toolkit_name": tool.toolkit_name,
+                                    "description": tool.description,
+                                    "parameters": tool.parameters,
+                                    "read_only": tool_is_read_only(&tool.slug),
+                                })
+                            })
+                            .collect();
+                        let body = if rows.is_empty() {
+                            format!(
+                                "No tools matched in the enabled toolkits ({}). Ask the user to enable the right toolkit in Integrations or try another query.",
+                                ctx.options.composio_toolkits.join(", ")
+                            )
+                        } else {
+                            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
+                        };
+                        let summary = if count > 10 {
+                            format!("Found {count} Composio tools (showing up to 10)")
+                        } else {
+                            format!("Found {count} Composio tools")
+                        };
+                        Ok((true, body, summary))
+                    }
+                    Err(message) => Err(message),
+                }
+            }
+            _ => Err("Composio integrations are not configured. Ask the user to add a Composio API key in Integrations.".into()),
+        },
+        "composio_execute_tool" => match &ctx.options.composio {
+            Some(client) => {
+                let tool_slug = args.get("tool_slug").and_then(Value::as_str).unwrap_or("");
+                if !ctx.options.allow_external_actions && !tool_is_read_only(tool_slug) {
+                    Err(format!(
+                        "Tool “{tool_slug}” can change external data. Ask the user to turn on Allow external actions in Agent settings before running it."
+                    ))
+                } else {
+                    let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let call = client.execute_tool(tool_slug, tool_args, &ctx.options.composio_toolkits);
+                    let outcome = tokio::select! {
+                        _ = cancel.cancelled() => Err("Cancelled.".to_string()),
+                        result = call => result.map_err(|err| format!("Composio tool call failed: {err}")),
+                    };
+                    match outcome {
+                        Ok(outcome) => {
+                            let summary = if outcome.ok {
+                                format!("Ran {tool_slug}")
+                            } else {
+                                format!("{tool_slug} failed: {}", truncate(&outcome.content, 140))
+                            };
+                            Ok((outcome.ok, outcome.content, summary))
+                        }
+                        Err(message) => Err(message),
+                    }
+                }
+            }
+            None => Err("Composio integrations are not configured. Ask the user to add a Composio API key in Integrations.".into()),
+        },
+        other => Err(format!("Unknown tool “{other}”.")),
+    };
+    match result {
+        Ok((ok, body, summary)) => (ok, body, summary),
+        Err(message) => (false, format!("Error: {message}"), truncate(&message, 180)),
+    }
+}
+
+// ---------------------------------------------------------------- system prompt and specs
+
+fn build_system_prompt(options: &AgentOptions, has_workspace: bool) -> String {
+    let mut prompt = String::from(
+        "You are Nitrogen Agent, an AI agent inside the Nitrogen app.\n\
+         The language model runs on a cloud provider. Tools run either on the user's computer inside the configured workspace folder, or through the user's own connected Composio integrations.\n\n\
+         How to work:\n\
+         - Use tools when they help answer or act. Never invent file contents, search results or integration results. If a tool returns an error, explain it plainly or try a safe alternative.\n\
+         - Workspace tools only reach files inside the workspace, using relative paths. Never try to escape the workspace. Nitrogen's own app data folder is always blocked.\n\
+         - File writes only work when the user enabled them in Agent settings. If writing is needed and disabled, say what you would change and ask the user to enable it.\n\
+         - For integrations: call composio_search_tools first, then composio_execute_tool with the matching slug and arguments from the returned schema. Only tools from toolkits the user enabled are available. By default only read-only tools are allowed; tools that change external data need the user to enable Allow external actions in Agent settings. Before sending, deleting or changing something external, state what you will do unless the user already asked for that action.\n\
+         - Do not claim an action happened unless the tool result confirms it.\n\
+         - Finish with a direct answer in the user's language, and state what you checked or changed.\n",
+    );
+    if !has_workspace {
+        prompt.push_str("\nNo workspace folder is configured, so local file tools are not available.\n");
+    }
+    let composio_ready = options.composio.is_some() && !options.composio_toolkits.is_empty();
+    if composio_ready {
+        prompt.push_str(&format!(
+            "\nEnabled Composio toolkits: {}. External actions are {}.\n",
+            options.composio_toolkits.join(", "),
+            if options.allow_external_actions { "allowed by the user" } else { "off: only read-only tools are allowed" }
+        ));
+    } else {
+        prompt.push_str("\nNo Composio integrations are enabled.\n");
+    }
+    if !options.skills.is_empty() {
+        prompt.push_str("\n## Enabled skills\n\nThe user enabled these instruction sets. Apply a skill when its description matches the task.\n");
+        let mut budget = MAX_SKILL_PROMPT_CHARS;
+        for skill in &options.skills {
+            let block = format!(
+                "\n### Skill: {}\n{}\n\n{}\n",
+                skill.name,
+                if skill.description.is_empty() { "" } else { &skill.description },
+                skill.instructions.trim()
+            );
+            if block.chars().count() > budget {
+                prompt.push_str("\n(More enabled skills were omitted because the enabled skill text reached the prompt guard of 40,000 characters.)\n");
+                break;
+            }
+            budget -= block.chars().count();
+            prompt.push_str(&block);
+        }
+    }
+    prompt
+}
+
+fn available_tools(workspace: bool, options: &AgentOptions) -> Vec<ToolSpec> {
+    let mut tools = Vec::new();
+    if workspace {
+        tools.extend(local_tools().into_iter().filter(|tool| tool.name != "write_file" || options.allow_writes));
+    }
+    if options.composio.is_some() && !options.composio_toolkits.is_empty() {
+        tools.extend(composio_tools());
+    }
+    tools
+}
+
+// ---------------------------------------------------------------- model call and loop
+
+struct ModelTurn {
+    text: String,
+    calls: Vec<ToolCall>,
+    provider_id: String,
+    provider_name: String,
+    model: String,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+    output_tokens_est: u32,
+}
+
+async fn call_provider(
+    provider: Arc<dyn Provider>,
+    model: &str,
+    request: ChatRequest,
+    cancel: CancellationToken,
+) -> Result<ModelTurn, CoreError> {
+    let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
+    let model_for_task = model.to_string();
+    let handle = tokio::spawn(async move { provider.chat(&model_for_task, &request, tx, cancel).await });
+    let mut turn = ModelTurn {
+        text: String::new(),
+        calls: Vec::new(),
+        provider_id: String::new(),
+        provider_name: String::new(),
+        model: model.to_string(),
+        finish_reason: None,
+        usage: None,
+        output_tokens_est: 0,
+    };
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Delta { text } => turn.text.push_str(&text),
+            StreamEvent::ToolCalls { calls } => turn.calls = calls,
+            StreamEvent::Done { provider, provider_name, model, finish_reason, usage, output_tokens_est } => {
+                if !provider.is_empty() {
+                    turn.provider_id = provider;
+                }
+                if !provider_name.is_empty() {
+                    turn.provider_name = provider_name;
+                }
+                if !model.trim().is_empty() {
+                    turn.model = model;
+                }
+                turn.finish_reason = finish_reason;
+                turn.usage = usage;
+                turn.output_tokens_est = turn.output_tokens_est.saturating_add(output_tokens_est);
+            }
+            StreamEvent::Meta { .. }
+            | StreamEvent::Queue { .. }
+            | StreamEvent::Status { .. }
+            | StreamEvent::Tool { .. } => {}
+        }
+    }
+    match handle.await {
+        Ok(Ok(())) => Ok(turn),
+        Ok(Err(err)) => Err(err),
+        Err(join) => Err(CoreError::Provider { provider: "agent".into(), message: format!("model task failed: {join}") }),
+    }
+}
+
+#[derive(Default)]
+struct UsageTotals {
+    prompt: Option<u32>,
+    completion: Option<u32>,
+    total: Option<u32>,
+    estimated: u32,
+}
+
+impl UsageTotals {
+    fn add(&mut self, turn: &ModelTurn) {
+        self.estimated = self.estimated.saturating_add(turn.output_tokens_est);
+        if let Some(usage) = turn.usage {
+            fn add_opt(slot: &mut Option<u32>, value: Option<u32>) {
+                if let Some(value) = value {
+                    *slot = Some(slot.unwrap_or(0).saturating_add(value));
+                }
+            }
+            add_opt(&mut self.prompt, usage.prompt_tokens);
+            add_opt(&mut self.completion, usage.completion_tokens);
+            add_opt(&mut self.total, usage.total_tokens);
+        }
+    }
+
+    fn snapshot(&self) -> Option<Usage> {
+        if self.prompt.is_none() && self.completion.is_none() && self.total.is_none() {
+            None
+        } else {
+            Some(Usage { prompt_tokens: self.prompt, completion_tokens: self.completion, total_tokens: self.total })
+        }
+    }
+}
+
+fn provider_failure(err: CoreError, provider: &dyn Provider, model: &str) -> RouteFailure {
+    err.failure(provider.id(), provider.name(), Some(model))
+}
+
+pub async fn run_agent(
+    providers: &[Arc<dyn Provider>],
+    target: &Target,
+    request: ChatRequest,
+    options: AgentOptions,
+    tx: mpsc::Sender<StreamEvent>,
+    cancel: CancellationToken,
+) -> Result<(), ChatError> {
+    if matches!(target, Target::Local { .. }) {
+        return Err(invalid_error(
+            "Agent mode needs a cloud model. Pick Auto route or a cloud model, or turn Agent off to chat with a local model. No local model was loaded or downloaded.",
+        ));
+    }
+    let has_user = request.messages.iter().any(|m| m.role == Role::User && !m.content.trim().is_empty());
+    if !has_user {
+        return Err(invalid_error("Write a message before sending."));
+    }
+    let workspace = match options.workspace.as_deref() {
+        Some(path) if !path.as_os_str().is_empty() => {
+            let canonical = std::fs::canonicalize(path)
+                .map_err(|_| invalid_error("The agent workspace is not a readable folder. Set it again in Agent settings."))?;
+            if !canonical.is_dir() {
+                return Err(invalid_error("The agent workspace must be a folder. Set it in Agent settings."));
+            }
+            Some(canonical)
+        }
+        _ => None,
+    };
+    if options.workspace.is_some() && workspace.is_none() {
+        return Err(invalid_error("The agent workspace path is empty. Set a folder in Agent settings."));
+    }
+    let denied_root = match options.denied_root.as_deref() {
+        Some(path) if !path.as_os_str().is_empty() => {
+            Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        }
+        _ => None,
+    };
+    if let (Some(ws), Some(denied)) = (&workspace, &denied_root) {
+        if ws.starts_with(denied) {
+            return Err(invalid_error(
+                "The agent workspace cannot be inside Nitrogen's app data folder. Choose another folder in Agent settings.",
+            ));
+        }
+    }
+
+    let tools = available_tools(workspace.is_some(), &options);
+    let system_prompt = build_system_prompt(&options, workspace.is_some());
+    let mut messages = Vec::with_capacity(request.messages.len() + 8);
+    messages.push(ChatMessage::new(Role::System, system_prompt));
+    messages.extend(request.messages.iter().cloned());
+    let sampling = request.sampling.clamped();
+
+    let mut route: Option<(usize, String)> = match target {
+        Target::Cloud { provider, model } => {
+            if model.trim().is_empty() {
+                return Err(invalid_error("No cloud model is selected."));
+            }
+            let Some(index) = providers.iter().position(|p| p.id() == provider) else {
+                let names: Vec<&str> = providers.iter().map(|p| p.id()).collect();
+                return Err(invalid_error(format!(
+                    "Unknown provider “{provider}”. Available providers: {}.",
+                    names.join(", ")
+                )));
+            };
+            Some((index, model.clone()))
+        }
+        Target::Auto => None,
+        Target::Local { .. } => unreachable!(),
+    };
+    let mut meta_sent = false;
+    let mut totals = UsageTotals::default();
+    let ctx = ToolContext {
+        workspace: workspace.as_deref(),
+        allow_writes: options.allow_writes,
+        denied_root: denied_root.as_deref(),
+        options: &options,
+    };
+
+    for round in 0..MAX_TOOL_ROUNDS {
+        if cancel.is_cancelled() {
+            return Err(cancelled_error(Vec::new()));
+        }
+        let last_round = round + 1 == MAX_TOOL_ROUNDS;
+        let round_request = ChatRequest {
+            messages: messages.clone(),
+            sampling: sampling.clone(),
+            tools: if last_round { Vec::new() } else { tools.clone() },
+        };
+        let turn = if let Some((index, model)) = route.clone() {
+            let provider = providers[index].clone();
+            if !meta_sent {
+                let _ = emit(
+                    &tx,
+                    &cancel,
+                    StreamEvent::Meta {
+                        provider: provider.id().to_string(),
+                        provider_name: provider.name().to_string(),
+                        model: model.clone(),
+                    },
+                )
+                .await?;
+                meta_sent = true;
+            }
+            match call_provider(provider.clone(), &model, round_request, cancel.clone()).await {
+                Ok(turn) => turn,
+                Err(err) if cancel.is_cancelled() || matches!(err, CoreError::Cancelled) => {
+                    return Err(cancelled_error(vec![err.failure(provider.id(), provider.name(), Some(&model))]));
+                }
+                Err(err) => {
+                    let failure = provider_failure(err, provider.as_ref(), &model);
+                    return Err(ChatError {
+                        kind: failure.kind,
+                        message: failure.message.clone(),
+                        attempts: vec![failure],
+                        can_run_local: false,
+                    });
+                }
+            }
+        } else {
+            let mut attempts: Vec<RouteFailure> = Vec::new();
+            let mut selected: Option<(usize, String, ModelTurn)> = None;
+            for (index, provider) in providers.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_error(attempts));
+                }
+                let model = provider.default_model().to_string();
+                let _ = emit(
+                    &tx,
+                    &cancel,
+                    StreamEvent::Meta {
+                        provider: provider.id().to_string(),
+                        provider_name: provider.name().to_string(),
+                        model: model.clone(),
+                    },
+                )
+                .await?;
+                match call_provider(provider.clone(), &model, round_request.clone(), cancel.clone()).await {
+                    Ok(turn) => {
+                        meta_sent = true;
+                        selected = Some((index, model, turn));
+                        break;
+                    }
+                    Err(err) if cancel.is_cancelled() || matches!(err, CoreError::Cancelled) => {
+                        attempts.push(err.failure(provider.id(), provider.name(), Some(&model)));
+                        return Err(cancelled_error(attempts));
+                    }
+                    Err(err) => {
+                        tracing::warn!(provider = provider.id(), error = %err, "agent auto route attempt failed; trying next provider");
+                        attempts.push(err.failure(provider.id(), provider.name(), Some(&model)));
+                    }
+                }
+            }
+            let Some((index, model, turn)) = selected else {
+                let summary = attempts
+                    .iter()
+                    .map(|a| format!("{}: {}", a.provider_name, a.message))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let kind = if attempts.iter().any(|a| matches!(a.kind, FailureKind::Busy | FailureKind::RateLimited)) {
+                    FailureKind::Busy
+                } else {
+                    attempts.last().map(|a| a.kind).unwrap_or(FailureKind::ProviderError)
+                };
+                return Err(ChatError {
+                    kind,
+                    message: format!("All {} free cloud routes failed. {summary}", attempts.len()),
+                    attempts,
+                    can_run_local: false,
+                });
+            };
+            route = Some((index, model));
+            turn
+        };
+
+        totals.add(&turn);
+        let provider = &providers[route.as_ref().map(|(index, _)| *index).unwrap_or(0)];
+        let served_provider_id = if turn.provider_id.is_empty() { provider.id().to_string() } else { turn.provider_id.clone() };
+        let served_provider_name =
+            if turn.provider_name.is_empty() { provider.name().to_string() } else { turn.provider_name.clone() };
+        let served_model = if turn.model.trim().is_empty() {
+            route.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+        } else {
+            turn.model.clone()
+        };
+
+        let mut calls = turn.calls;
+        if calls.len() > MAX_TOOL_CALLS_PER_ROUND {
+            calls.truncate(MAX_TOOL_CALLS_PER_ROUND);
+        }
+        if !calls.is_empty() && !last_round {
+            messages.push(ChatMessage::with_tool_calls(turn.text.clone(), calls.clone()));
+            for call in &calls {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_error(Vec::new()));
+                }
+                let _ = emit(
+                    &tx,
+                    &cancel,
+                    StreamEvent::Status {
+                        stage: "tool".into(),
+                        message: format!("Running {}", call.name),
+                        progress: None,
+                    },
+                )
+                .await?;
+                let (ok, body, summary) = execute_tool(&call.name, &call.arguments, &ctx, &cancel).await;
+                let _ = emit(
+                    &tx,
+                    &cancel,
+                    StreamEvent::Tool {
+                        name: call.name.clone(),
+                        arguments: truncate(&call.arguments, 240),
+                        output: truncate(&summary, 240),
+                        ok,
+                    },
+                )
+                .await?;
+                messages.push(ChatMessage::tool_result(call.id.clone(), body));
+            }
+            continue;
+        }
+
+        let finish_reason = if !calls.is_empty() && last_round {
+            Some("tool_round_guard".to_string())
+        } else {
+            turn.finish_reason.clone()
+        };
+        let mut final_text = turn.text;
+        if !calls.is_empty() && last_round {
+            let note = format!(
+                "\n\n(The agent reached the {MAX_TOOL_ROUNDS}-round tool guard while trying to call {}. It stopped tool execution; ask it to continue if needed.)",
+                calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+            );
+            final_text.push_str(&note);
+        }
+        if !final_text.is_empty() {
+            let _ = emit(&tx, &cancel, StreamEvent::Delta { text: final_text }).await?;
+        }
+        let _ = emit(
+            &tx,
+            &cancel,
+            StreamEvent::Done {
+                provider: served_provider_id,
+                provider_name: served_provider_name,
+                model: served_model,
+                finish_reason,
+                usage: totals.snapshot(),
+                output_tokens_est: totals.estimated,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    Err(invalid_error("The agent loop ended without an answer."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn relative_paths_reject_traversal_and_absolute_paths() {
+        assert!(relative_path("../outside.txt").is_err());
+        assert!(relative_path("/etc/passwd").is_err());
+        assert!(relative_path("a/../../b").is_err());
+        assert_eq!(relative_path("src/main.rs").unwrap(), PathBuf::from("src").join("main.rs"));
+        assert_eq!(relative_path("./notes.txt").unwrap(), PathBuf::from("notes.txt"));
+    }
+
+    #[test]
+    fn write_is_off_by_default_and_paths_stay_inside_the_workspace() {
+        let (_guard, root) = temp_workspace();
+        let args = json!({"path": "note.txt", "content": "hello"});
+        assert!(write_file(&root, &args, false, None).is_err());
+        let (body, _) = write_file(&root, &args, true, None).unwrap();
+        assert!(body.contains("5 bytes"));
+        assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), "hello");
+        let escape = json!({"path": "../escape.txt", "content": "nope"});
+        assert!(write_file(&root, &escape, true, None).is_err());
+        let nested = json!({"path": "missing/sub/file.txt", "content": "nope"});
+        assert!(write_file(&root, &nested, true, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let (guard, root) = temp_workspace();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        let link = root.join("link");
+        symlink(outside.path(), &link).unwrap();
+        assert!(resolve_existing(&root, "link/secret.txt", None).is_err());
+        assert!(resolve_for_write(&root, "link/new.txt", None).is_err());
+        // A dangling symlink inside the workspace must not let a write land outside it.
+        let dangling = root.join("dangling.txt");
+        let outside_target = outside.path().join("created.txt");
+        symlink(&outside_target, &dangling).unwrap();
+        assert!(write_file(&root, &json!({"path": "dangling.txt", "content": "escaped"}), true, None).is_err());
+        assert!(!outside_target.exists());
+        drop(guard);
+    }
+
+    #[test]
+    fn read_file_pages_lines_and_lists_entries() {
+        let (_guard, root) = temp_workspace();
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let (body, _) = read_file(&root, &json!({"path": "a.txt", "start_line": 2, "end_line": 3}), None).unwrap();
+        assert!(body.contains("two\nthree"));
+        assert!(!body.contains("four"));
+        let (listing, _) = list_dir(&root, &json!({}), None).unwrap();
+        assert!(listing.contains("a.txt"));
+        assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("four"));
+    }
+
+    #[test]
+    fn app_data_folder_is_blocked_even_inside_a_parent_workspace() {
+        let (_guard, root) = temp_workspace();
+        let app_data = root.join("app-data");
+        std::fs::create_dir_all(&app_data).unwrap();
+        std::fs::write(app_data.join("composio.key"), "secret").unwrap();
+        let denied = std::fs::canonicalize(&app_data).unwrap();
+        assert!(read_file(&root, &json!({"path": "app-data/composio.key"}), Some(&denied)).is_err());
+        assert!(write_file(&root, &json!({"path": "app-data/composio.key", "content": "x"}), true, Some(&denied)).is_err());
+        assert!(list_dir(&root, &json!({"path": "app-data"}), Some(&denied)).is_err());
+        std::fs::write(root.join("ok.txt"), "ok").unwrap();
+        assert!(read_file(&root, &json!({"path": "ok.txt"}), Some(&denied)).is_ok());
+    }
+
+    #[test]
+    fn system_prompt_includes_enabled_skills_only() {
+        let skill = Skill {
+            id: "s1".into(),
+            name: "Demo".into(),
+            description: "Does demo".into(),
+            instructions: "Do the demo carefully.".into(),
+            builtin: false,
+        };
+        let options = AgentOptions { skills: vec![skill], ..Default::default() };
+        let prompt = build_system_prompt(&options, false);
+        assert!(prompt.contains("Demo"));
+        assert!(prompt.contains("Do the demo carefully."));
+        assert!(prompt.contains("No workspace folder"));
+    }
+}

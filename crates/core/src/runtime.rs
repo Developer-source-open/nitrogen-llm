@@ -291,6 +291,19 @@ impl Nitrogen {
         )))
     }
 
+    /// Agent mode: a cloud model runs tool rounds against local workspace tools, skills and Composio.
+    /// Local targets are rejected before any weights are resolved or downloaded.
+    pub async fn stream_agent(
+        &self,
+        target: &Target,
+        request: ChatRequest,
+        options: crate::agent::AgentOptions,
+        tx: mpsc::Sender<StreamEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), ChatError> {
+        crate::agent::run_agent(&self.providers, target, request, options, tx, cancel).await
+    }
+
     pub async fn stream_chat(
         &self,
         target: &Target,

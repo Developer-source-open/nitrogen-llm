@@ -1,13 +1,18 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use nitrogen_core::agent::AgentOptions;
+use nitrogen_core::composio::{
+    allowed_connect_url, ComposioClient, ComposioStatus, ComposioToolkit, ConnectLink,
+};
 use nitrogen_core::openai_server::{self, ServerHandle};
 use nitrogen_core::registry::ModelEntry;
 use nitrogen_core::types::{
     now_iso, title_from_prompt, Catalog, Chat, ChatError, ChatMessage, ChatRequest, CloudMatch, FailureKind,
-    HfModelSummary, HfResolution, MessageMeta, Role, Sampling, Settings, StreamEvent, Target,
+    HfModelSummary, HfResolution, MessageMeta, Role, Sampling, Settings, Skill, StreamEvent, Target,
 };
 use nitrogen_core::Nitrogen;
 use serde::Serialize;
@@ -334,8 +339,14 @@ async fn stream_start(
     chat: Chat,
     target: Target,
     sampling: Sampling,
+    agent: Option<bool>,
 ) -> Result<StreamStart, String> {
     let state = state.inner().clone();
+    let live_settings = state.settings.lock().unwrap().clone();
+    let agent_on = agent.unwrap_or(live_settings.agent_enabled);
+    if agent_on && target.is_local() {
+        return Err("Agent mode needs a cloud model. Pick Auto route or a cloud model, or turn Agent off to chat with a local model. No local model was loaded or downloaded.".to_string());
+    }
     {
         let run = state.run.lock().unwrap();
         if let Some(run) = run.as_ref() {
@@ -363,7 +374,40 @@ async fn stream_start(
     }
     clean.updated_at = now_iso();
     let saved_initial = state.nitrogen.store().save_chat(&clean).map_err(|e| e.to_string())?;
-    let request = ChatRequest { messages: saved_initial.messages.clone(), sampling: sampling.clamped() };
+    let request = ChatRequest { messages: saved_initial.messages.clone(), sampling: sampling.clamped(), tools: Vec::new() };
+    let agent_options = if agent_on {
+        let skills = state.nitrogen.store().enabled_skills(&live_settings.enabled_skills);
+        let composio = if live_settings.composio_enabled && !live_settings.composio_toolkits.is_empty() {
+            match (state.nitrogen.store().load_composio_key(), state.nitrogen.store().composio_user_id()) {
+                (Some(key), Ok(user_id)) => match ComposioClient::new(key, user_id) {
+                    Ok(client) => Some(Arc::new(client)),
+                    Err(err) => {
+                        tracing::warn!("Composio client could not start: {err}");
+                        None
+                    }
+                },
+                (None, _) => None,
+                (_, Err(err)) => {
+                    tracing::warn!("Composio user id could not be read: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Some(AgentOptions {
+            workspace: live_settings.agent_workspace.clone().map(PathBuf::from),
+            allow_writes: live_settings.agent_allow_writes,
+            allow_external_actions: live_settings.agent_allow_external_actions,
+            denied_root: Some(state.nitrogen.store().root().to_path_buf()),
+            skills,
+            composio,
+            composio_toolkits: live_settings.composio_toolkits.clone(),
+        })
+    } else {
+        None
+    };
+    let buffered = agent_options.is_some();
 
     let run_id = format!("run-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let cancel = CancellationToken::new();
@@ -397,7 +441,10 @@ async fn stream_start(
         let gen_nitrogen = nitrogen.clone();
         let gen_cancel = cancel_task.clone();
         let gen_handle = tokio::spawn(async move {
-            gen_nitrogen.stream_chat(&target, request, tx, gen_cancel).await
+            match agent_options {
+                Some(options) => gen_nitrogen.stream_agent(&target, request, options, tx, gen_cancel).await,
+                None => gen_nitrogen.stream_chat(&target, request, tx, gen_cancel).await,
+            }
         });
 
         let mut first_token_ms: Option<u64> = None;
@@ -421,7 +468,7 @@ async fn stream_start(
                 can_run_local: !target_is_local,
             }),
         };
-        finalize_run(run_shared, &run_id_task, &nitrogen, &chat_user, &cancel_task, started, first_token_ms, outcome);
+        finalize_run(run_shared, &run_id_task, &nitrogen, &chat_user, &cancel_task, started, first_token_ms, buffered, outcome);
     });
 
     Ok(StreamStart { run_id, chat: saved_initial })
@@ -436,6 +483,7 @@ fn finalize_run(
     cancel: &CancellationToken,
     started: Instant,
     first_token_ms: Option<u64>,
+    buffered: bool,
     outcome: Result<(), ChatError>,
 ) {
     let events = {
@@ -450,6 +498,7 @@ fn finalize_run(
     let mut model = String::new();
     let mut queue_position = None;
     let mut content = String::new();
+    let mut tool_steps: Vec<String> = Vec::new();
     let mut done: Option<(String, String, String, Option<String>, Option<u32>, u32)> = None;
     for event in &events {
         match event {
@@ -482,7 +531,10 @@ fn finalize_run(
                     *output_tokens_est,
                 ));
             }
-            StreamEvent::Status { .. } => {}
+            StreamEvent::Tool { name, output, .. } => {
+                tool_steps.push(format!("{name}: {output}"));
+            }
+            StreamEvent::Status { .. } | StreamEvent::ToolCalls { .. } => {}
         }
     }
     if let Some((p, pn, m, _, _, _)) = &done {
@@ -515,7 +567,14 @@ fn finalize_run(
             (content.chars().count() as u32).div_ceil(4)
         }
     });
-    let generation_ms = latency_ms.saturating_sub(first_token_ms.unwrap_or(0)).max(1);
+    // Agent rounds buffer their text until the round ends, so the first Delta arrives at the end
+    // of the run. Report no first-token time and measure speed over the whole run instead.
+    let reported_first_token_ms = if buffered { None } else { first_token_ms };
+    let generation_ms = if buffered {
+        latency_ms.max(1)
+    } else {
+        latency_ms.saturating_sub(first_token_ms.unwrap_or(0)).max(1)
+    };
     // Reasoning models report reasoning tokens in completion_tokens before any visible
     // text; use the visible-text estimate for the visible-phase speed when it is much
     // smaller than the provider count.
@@ -537,12 +596,13 @@ fn finalize_run(
             provider_name,
             model,
             queue_position,
-            first_token_ms,
+            first_token_ms: reported_first_token_ms,
             tokens_per_sec,
             tokens: Some(tokens),
             tokens_estimated,
             latency_ms: Some(latency_ms),
             finish_reason: Some(finish_reason.clone()),
+            tool_steps,
         })
     } else {
         None
@@ -550,7 +610,7 @@ fn finalize_run(
 
     let mut saved = chat_user.clone();
     if !content.is_empty() || outcome.is_ok() {
-        saved.messages.push(ChatMessage { role: Role::Assistant, content, meta: meta.clone() });
+        saved.messages.push(ChatMessage { role: Role::Assistant, content, meta: meta.clone(), tool_calls: Vec::new(), tool_call_id: None });
     }
     let (saved_chat, save_error) = match nitrogen.store().save_chat(&saved) {
         Ok(chat) => (Some(chat), None),
@@ -563,7 +623,7 @@ fn finalize_run(
             active.finished = true;
             active.error = error;
             active.cancelled = cancelled;
-            active.first_token_ms = first_token_ms;
+            active.first_token_ms = reported_first_token_ms;
             active.latency_ms = Some(latency_ms);
             active.final_meta = meta;
             active.saved_chat = saved_chat;
@@ -611,6 +671,155 @@ fn stream_cancel(state: State<'_, AppState>, run_id: String) -> Result<(), Strin
 #[tauri::command]
 fn take_drop_events(state: State<'_, AppState>) -> Vec<DropEventDto> {
     std::mem::take(&mut *state.drops.lock().unwrap())
+}
+
+// ---------------------------------------------------------------- Skills
+
+#[tauri::command]
+fn list_skills(state: State<'_, AppState>) -> Vec<Skill> {
+    state.nitrogen.store().list_skills()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn save_skill(
+    state: State<'_, AppState>,
+    name: String,
+    description: String,
+    instructions: String,
+) -> Result<Vec<Skill>, String> {
+    state
+        .nitrogen
+        .store()
+        .save_skill(&name, &description, &instructions)
+        .map_err(|e| e.to_string())?;
+    Ok(state.nitrogen.store().list_skills())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_skill(state: State<'_, AppState>, id: String) -> Result<Vec<Skill>, String> {
+    state.nitrogen.store().delete_skill(&id).map_err(|e| e.to_string())?;
+    let mut settings = state.settings.lock().unwrap().clone();
+    if settings.enabled_skills.iter().any(|skill| skill == &id) {
+        settings.enabled_skills.retain(|skill| skill != &id);
+        if let Ok(saved) = state.nitrogen.store().save_settings(&settings) {
+            *state.settings.lock().unwrap() = saved;
+        }
+    }
+    Ok(state.nitrogen.store().list_skills())
+}
+
+// ---------------------------------------------------------------- Composio integrations
+
+fn composio_client(state: &AppState) -> Result<ComposioClient, String> {
+    let key = state
+        .nitrogen
+        .store()
+        .load_composio_key()
+        .ok_or_else(|| "Add your Composio API key in Integrations first.".to_string())?;
+    let user_id = state.nitrogen.store().composio_user_id().map_err(|e| e.to_string())?;
+    ComposioClient::new(key, user_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn composio_status(state: State<'_, AppState>) -> Result<ComposioStatus, String> {
+    let Some(key) = state.nitrogen.store().load_composio_key() else {
+        return Ok(ComposioStatus { has_key: false, accounts: Vec::new(), error: None });
+    };
+    let user_id = match state.nitrogen.store().composio_user_id() {
+        Ok(id) => id,
+        Err(err) => {
+            return Ok(ComposioStatus { has_key: true, accounts: Vec::new(), error: Some(err.to_string()) });
+        }
+    };
+    match ComposioClient::new(key, user_id) {
+        Ok(client) => Ok(client.status().await),
+        Err(err) => Ok(ComposioStatus { has_key: true, accounts: Vec::new(), error: Some(err.to_string()) }),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn save_composio_key(state: State<'_, AppState>, key: String) -> Result<ComposioStatus, String> {
+    let state = state.inner().clone();
+    let clean = key.trim().to_string();
+    let user_id = state.nitrogen.store().composio_user_id().map_err(|e| e.to_string())?;
+    let client = ComposioClient::new(clean.clone(), user_id).map_err(|e| e.to_string())?;
+    client.verify().await.map_err(|e| e.to_string())?;
+    state.nitrogen.store().save_composio_key(&clean).map_err(|e| e.to_string())?;
+    let mut settings = state.settings.lock().unwrap().clone();
+    settings.composio_enabled = true;
+    match state.nitrogen.store().save_settings(&settings) {
+        Ok(saved) => {
+            *state.settings.lock().unwrap() = saved;
+            Ok(client.status().await)
+        }
+        Err(err) => {
+            *state.settings.lock().unwrap() = settings;
+            Err(err.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+async fn clear_composio_key(state: State<'_, AppState>) -> Result<ComposioStatus, String> {
+    let state = state.inner().clone();
+    state.nitrogen.store().clear_composio_key().map_err(|e| e.to_string())?;
+    let mut settings = state.settings.lock().unwrap().clone();
+    settings.composio_enabled = false;
+    match state.nitrogen.store().save_settings(&settings) {
+        Ok(saved) => {
+            *state.settings.lock().unwrap() = saved;
+            Ok(ComposioStatus { has_key: false, accounts: Vec::new(), error: None })
+        }
+        Err(err) => {
+            *state.settings.lock().unwrap() = settings;
+            Err(err.to_string())
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn composio_toolkits(state: State<'_, AppState>, query: Option<String>) -> Result<Vec<ComposioToolkit>, String> {
+    let client = composio_client(&state)?;
+    client.toolkits(query.as_deref().unwrap_or("")).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn composio_connect(state: State<'_, AppState>, toolkit: String) -> Result<ConnectLink, String> {
+    let client = composio_client(&state)?;
+    client.connect_link(&toolkit).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn open_connect_link(url: String) -> Result<(), String> {
+    if !allowed_connect_url(&url) {
+        return Err("Only https://*.composio.dev connect links can be opened from Nitrogen.".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open the browser: {e}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open the browser: {e}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open the browser: {e}"));
+    }
+    #[allow(unreachable_code)]
+    Err("Opening a browser is not supported on this platform.".to_string())
 }
 
 pub fn run() {
@@ -670,7 +879,16 @@ pub fn run() {
             stream_start,
             stream_poll,
             stream_cancel,
-            take_drop_events
+            take_drop_events,
+            list_skills,
+            save_skill,
+            delete_skill,
+            composio_status,
+            save_composio_key,
+            clear_composio_key,
+            composio_toolkits,
+            composio_connect,
+            open_connect_link
         ]);
 
     builder

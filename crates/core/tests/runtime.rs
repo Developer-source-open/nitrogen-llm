@@ -12,6 +12,7 @@ fn request(text: &str) -> ChatRequest {
     ChatRequest {
         messages: vec![ChatMessage::new(Role::User, text)],
         sampling: Sampling::default(),
+        tools: Vec::new(),
     }
 }
 
@@ -146,7 +147,7 @@ async fn empty_prompt_is_rejected_before_any_provider_call() {
     let dir = tempfile::tempdir().unwrap();
     let nitrogen = Nitrogen::with_providers(dir.path().to_path_buf(), vec![]).unwrap();
     let (tx, _rx) = mpsc::channel(8);
-    let req = ChatRequest { messages: vec![ChatMessage::new(Role::User, "   ")], sampling: Sampling::default() };
+    let req = ChatRequest { messages: vec![ChatMessage::new(Role::User, "   ")], sampling: Sampling::default(), tools: Vec::new() };
     let err = nitrogen
         .stream_chat(&Target::Auto, req, tx, CancellationToken::new())
         .await

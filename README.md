@@ -1,6 +1,6 @@
 # Nitrogen LLM
 
-A free, keyless LLM chat app written in Rust. Open the window and type. No account, no API key, no install of Python/Ollama/llama.cpp, and no quota or meter in our code.
+A free, keyless LLM chat app written in Rust. Open the window and type. No account, no API key, no install of Python/Ollama/llama.cpp, and no quota or meter in our code. Turn on Agent mode to let a cloud model use tools on your computer inside a workspace you choose, plus reusable skills and optional Composio integrations with your own key.
 
 Nitrogen calls free, anonymous public inference routes by default. If those routes are down or the model you picked is not hosted on them, you can run a model in-process on your own machine with [candle](https://github.com/huggingface/candle). The local engine is compiled into the app; weights download on demand and stay in your app-data folder.
 
@@ -9,6 +9,9 @@ The whole codebase is Rust: [Tauri 2](https://tauri.app) shell, [Leptos 0.8](htt
 ## What it does
 
 - **Cloud by default.** A small automatic router tries live keyless providers in order. It fails over only before the first visible token. After text starts streaming, it finishes or fails on that route; it never silently switches mid-answer.
+- **Agent mode (cloud model + local tools).** With Agent on, a cloud model can call tools that run on this computer inside a workspace folder you choose: list files, read files, and (only when you allow it) write files. It can also use enabled skills and Composio integration tools (read-only tools by default; external actions need a separate opt-in). Agent mode never downloads a model and rejects local targets before any weights are touched.
+- **Skills.** SKILL.md-compatible instruction sets stored in your app data folder. Three starter skills are bundled; you can create, enable, disable and delete custom skills. Enabled skills are added to the agent system prompt.
+- **Composio integrations (bring your own key).** Add your own Composio API key in Integrations, browse toolkits, enable the ones the agent may use, and connect accounts through Composio's connect links. The key is stored only on this computer.
 - **Live status.** Provider, exact model, queue position (AI Horde), tokens per second, latency to first token, final latency and token counts are shown as they happen. Limits stated by each provider are shown in the UI as operator limits, not hidden.
 - **Hugging Face Hub browser.** Search public models without a token, filter to GGUF, inspect files and tags, see whether a live cloud route serves the model, and use it or run it locally when the format is supported.
 - **Model import.** Register a `.gguf` or `.safetensors` file from disk, or a public Hugging Face repo id, under a name. Local files are validated (GGUF header/metadata or safetensors header + `config.json`) before registration. Drag a file onto the window to start an import.
@@ -152,8 +155,42 @@ To add or replace a provider, implement `Provider` and add it to `builtin_provid
 - **The localhost endpoint binds to loopback only.** It checks the `Host` header and rejects non-loopback hosts. It has no authentication, by design; anything that can reach `127.0.0.1` on your machine can use it while enabled.
 - **No streaming for non-streaming endpoint requests.** `/v1/chat/completions` with `stream: false` waits for the full reply.
 - **No app-side limits.** Nitrogen adds no request quota, usage limit, rate limit, metering, or history truncation to cloud chat, and sends the full conversation on every turn. It never switches away from a cloud model mid-answer. The limits listed above belong to the third-party providers and your own hardware; the providers' rate limits, queues and context windows still apply.
+- **Agent mode needs a cloud model that supports tool calling.** Free routes vary in tool-calling support and reliability; a route that ignores tools or returns malformed calls can fail the turn. Agent mode uses up to 12 model rounds per message and buffers each round, so replies are not streamed token by token. Workspace tools are limited to the chosen folder and the size/line limits above; writes are off by default. Nitrogen's own app data folder is always blocked from workspace tools, even if it sits inside the workspace. Intermediate tool messages are not persisted in chat history.
+- **Composio is optional and third-party.** You need your own Composio account and API key, and each toolkit must be connected in Composio. Nitrogen does not bundle a key, does not control Composio's catalog, pricing, limits or uptime, and only offers tools from toolkits you enable. Tool slugs and schemas come from Composio; the agent can still be misled by prompt injection in content it reads. External actions are off by default: only tools whose slugs look read-only (get, list, search, fetch and similar) can run until you turn on **Allow external actions** in Agent settings. That check is a name heuristic, not a guarantee from Composio, so review connected accounts and enabled toolkits.
 - **Linux arm64 needs FP16.** The arm64 `.deb` is compiled with the `fp16` target feature because candle's `gemm-common` requires it (see `.cargo/config.toml`). It runs on ARMv8.2+ CPUs such as Raspberry Pi 5, Graviton, or recent Snapdragon chips, and may crash with an illegal instruction on older ARMv8.0 boards such as Raspberry Pi 4. Use the amd64 build on x86_64 machines.
 - **Unsigned builds.** CI produces unsigned installers unless signing credentials are configured.
+
+## Agent mode, skills and integrations
+
+Agent mode is a cloud-model tool loop. The model runs on the selected cloud route (Auto route or a pinned cloud model); tools execute locally in the app or through Composio. Local models cannot run agent tools: turning Agent on while a local target is selected is blocked, and switching to a local target turns Agent off. If an agent request reaches the core with a local target, it is rejected before any local weights are resolved or downloaded. Agent mode never downloads a model.
+
+### Workspace tools
+
+Set a workspace folder in **Agent** in the top bar. The folder must already exist. Tools offered to the model:
+
+- `list_files` — list files and folders inside the workspace (up to 200 entries per call).
+- `read_file` — read a UTF-8 text file inside the workspace. Returns up to 200 lines by default; `start_line`/`end_line` select a range of at most 1,000 lines. Files over 2 MB are refused.
+- `write_file` — create or overwrite a UTF-8 file inside the workspace. **Off by default**; only offered and allowed when **Allow file writes** is on. Parent folders must already exist; content is capped at 512 KB per write.
+
+Paths must be relative to the workspace. Absolute paths, `..` components and symlinks that resolve outside the workspace are refused. Nitrogen's own app data folder (which holds chats, settings, skills and `composio.key`) is always refused, and a workspace inside it is rejected. Writes overwrite existing files without a backup. The workspace folder path is stored in `settings.json`; tool results are sent back to the cloud model.
+
+The agent loop allows up to 12 model rounds per message. The last round is sent without tools so the model must answer. Tool steps are saved with the reply in `meta.tool_steps`; intermediate assistant tool-call and tool-result messages are not kept in chat history. Agent replies are buffered per round, so the final answer appears after the tool rounds finish instead of streaming token by token.
+
+### Skills
+
+Skills live in `<app-data>/skills/<id>/SKILL.md` with YAML frontmatter (`name`, `description`) and markdown instructions. Three bundled starter skills (`builtin-code-review`, `builtin-document-summary`, `builtin-release-notes`) are seeded once when the skills folder is first created; they can be disabled but not deleted. Custom skills are created and deleted in **Skills** in the top bar. Enabled skill instructions are added to the agent system prompt (with a 40,000-character prompt guard for enabled skill text). Skills are instructions only: they do not run code, download models or add tools. Only enable skills you trust, because their text becomes part of the model's instructions.
+
+### Composio integrations
+
+Integrations use [Composio](https://composio.dev) REST API v3.1 with **your own** Composio project API key. Nitrogen does not include a key or a Composio account. In **Integrations** in the top bar you can:
+
+- save a key (it is checked with Composio before saving, stored in `<app-data>/composio.key` with `0600` permissions on Unix, and never returned to the UI or logged);
+- turn Composio on or off for agent mode;
+- search the toolkit catalog and enable the toolkits the agent may use;
+- view connected accounts for this app's generated user id (stored in `integrations.json`);
+- create a Composio connect link for a toolkit and open it in your browser. Nitrogen only opens `https://` links on `composio.dev` or `*.composio.dev`.
+
+The agent gets two meta-tools: `composio_search_tools` and `composio_execute_tool`. Search results include each tool's input schema and a read-only hint. Execution is refused unless the tool slug belongs to a toolkit you enabled. By default, tools that do not look read-only are also refused; turn on **Allow external actions** in Agent settings to allow them. This is a conservative slug-name heuristic, not a permission system from Composio, so review connected accounts and enabled toolkits. Composio is a third-party service with its own account, pricing, rate limits and logging rules; tool calls and connected accounts go through Composio with your key. Tool results are sent back to the cloud model, so content the agent reads can influence later tool calls. Review external side effects; the system prompt asks the agent to confirm destructive actions unless you already requested them.
 
 ## Hugging Face browser
 
@@ -221,20 +258,23 @@ Everything is stored as plain JSON in your OS app-data folder (`dev.Nitrogen.Nit
 settings.json
 models.json
 chats/<chat-id>.json
+skills/<skill-id>/SKILL.md
+composio.key            (only if you save a Composio key; 0600 on Unix)
+integrations.json       (generated Composio user id)
 models/<model-id>/weights/...
 models/<model-id>/tokenizer/...
 ```
 
-- No accounts, API keys, telemetry, analytics, metering, quotas or paywalls exist in this codebase. The only anonymous placeholder is AI Horde's public `0000000000` string.
+- No Nitrogen accounts, telemetry, analytics, metering, quotas or paywalls exist in this codebase. The only anonymous placeholder is AI Horde's public `0000000000` string. If you use Composio integrations, your own Composio API key is stored locally in `composio.key` and sent only to `backend.composio.dev`; it is never returned to the UI or written to logs.
 - Your prompts go directly from this app to the cloud provider that serves the reply (Kilo Gateway, OVHcloud or AI Horde). Their logging and retention rules are their own; Kilo's free routes may route to upstreams that log prompts, and AI Horde uses volunteer workers. The app shows each provider's note before and during use. Local models never send prompts over the network after weights and tokenizer files are downloaded.
-- Hugging Face requests use the public Hub API without a token.
+- Hugging Face requests use the public Hub API without a token. Composio requests go to `https://backend.composio.dev/api/v3.1` with your key when you enable integrations; Composio's own privacy terms apply.
 - The download page at https://nitrogen-llm.vercel.app is static. It has no backend and sets no cookies. Prompts never pass through Vercel: the desktop app sends them directly to the cloud provider that serves the reply, or keeps them on your machine for local runs.
 
 ## Repository layout
 
 ```
 crates/types   shared serde types used by core and the WASM UI
-crates/core    providers, HF client, registry, store, candle local engine, OpenAI-compatible server
+crates/core    providers, HF client, registry, store, candle local engine, agent loop, skills, Composio client, OpenAI-compatible server
 crates/app     Tauri 2 shell and commands
 crates/app/ui  Leptos 0.8 frontend, styles, fonts, bridge.js
 site           Vercel static download page: installers, sizes, SHA-256 checksums, no backend
@@ -246,7 +286,7 @@ DESIGN.md      design tokens and rationale
 
 - `crates/app/build.rs` runs Trunk for the UI. It uses `target/ui-build` as Trunk's target directory so Trunk does not deadlock on the workspace target lock. Set `NITROGEN_SKIP_UI_BUILD=1` to reuse an existing `crates/app/ui/dist` (for example after running `trunk build --release` in `crates/app/ui`).
 - The HTTP client is `reqwest` with rustls. Network timeouts: 15 s connect, 75 s to response headers, 180 s idle between stream chunks.
-- Provider tests use local axum mock servers; runtime tests inject fake providers through `Nitrogen::with_providers`; the local smoke test is `#[ignore]` because it downloads the built-in weights.
+- Provider tests use local axum mock servers; runtime and agent tests inject fake providers through `Nitrogen::with_providers`; the local smoke test is `#[ignore]` because it downloads the built-in weights.
 
 ## License
 

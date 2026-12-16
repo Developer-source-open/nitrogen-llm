@@ -9,4 +9,5 @@ description = "Serializable data types shared by the Nitrogen core, shell and WA
 [dependencies]
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true

@@ -26,6 +26,7 @@ pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 impl Role {
@@ -34,6 +35,7 @@ impl Role {
             Role::System => "system",
             Role::User => "user",
             Role::Assistant => "assistant",
+            Role::Tool => "tool",
         }
     }
 
@@ -42,6 +44,7 @@ impl Role {
             "system" => Some(Role::System),
             "user" => Some(Role::User),
             "assistant" => Some(Role::Assistant),
+            "tool" => Some(Role::Tool),
             _ => None,
         }
     }
@@ -66,6 +69,15 @@ pub struct MessageMeta {
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,12 +86,32 @@ pub struct ChatMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<MessageMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), meta: None }
+        Self { role, content: content.into(), meta: None, tool_calls: Vec::new(), tool_call_id: None }
     }
+
+    pub fn with_tool_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self { tool_calls, ..Self::new(Role::Assistant, content) }
+    }
+
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { tool_call_id: Some(tool_call_id.into()), ..Self::new(Role::Tool, content) }
+    }
+}
+
+/// JSON-schema function tool advertised to an OpenAI-compatible model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,13 +143,20 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub sampling: Sampling,
+    #[serde(default)]
+    pub tools: Vec<ToolSpec>,
 }
 
 impl ChatRequest {
     pub fn wire_messages(&self) -> Vec<WireMessage> {
         self.messages
             .iter()
-            .filter(|m| !m.content.is_empty() || m.role == Role::System)
+            .filter(|m| {
+                !m.content.is_empty()
+                    || m.role == Role::System
+                    || m.role == Role::Tool
+                    || !m.tool_calls.is_empty()
+            })
             .map(|m| WireMessage { role: m.role, content: m.content.clone() })
             .collect()
     }
@@ -224,6 +263,17 @@ pub enum StreamEvent {
     Delta {
         text: String,
     },
+    /// Complete tool calls accumulated from one model response.
+    ToolCalls {
+        calls: Vec<ToolCall>,
+    },
+    /// One executed agent tool step, for live activity and the saved turn metadata.
+    Tool {
+        name: String,
+        arguments: String,
+        output: String,
+        ok: bool,
+    },
     Done {
         provider: String,
         provider_name: String,
@@ -320,6 +370,16 @@ pub struct Settings {
     pub endpoint_enabled: bool,
     pub endpoint_port: u16,
     pub last_chat_id: Option<String>,
+    /// Agent mode runs a cloud model with local workspace tools, skills and Composio integrations.
+    pub agent_enabled: bool,
+    pub agent_workspace: Option<String>,
+    /// File writes are off until the user explicitly enables them; reads stay inside the workspace.
+    pub agent_allow_writes: bool,
+    /// When false, Composio tools that can change external data are refused.
+    pub agent_allow_external_actions: bool,
+    pub enabled_skills: Vec<String>,
+    pub composio_enabled: bool,
+    pub composio_toolkits: Vec<String>,
 }
 
 impl Default for Settings {
@@ -331,6 +391,13 @@ impl Default for Settings {
             endpoint_enabled: false,
             endpoint_port: 11435,
             last_chat_id: None,
+            agent_enabled: false,
+            agent_workspace: None,
+            agent_allow_writes: false,
+            agent_allow_external_actions: false,
+            enabled_skills: Vec::new(),
+            composio_enabled: false,
+            composio_toolkits: Vec::new(),
         }
     }
 }
@@ -342,8 +409,40 @@ impl Settings {
         if next.endpoint_port < 1024 {
             next.endpoint_port = 11435;
         }
+        // Agent mode needs a cloud model; local targets are plain chat only.
+        if next.target.is_local() {
+            next.agent_enabled = false;
+        }
+        next.agent_workspace = next
+            .agent_workspace
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty() && path.len() <= 4096);
+        let clean_list = |items: Vec<String>| {
+            let mut out = Vec::new();
+            for item in items {
+                let item = item.trim().to_string();
+                if !item.is_empty() && item.len() <= 64 && !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+            out.truncate(100);
+            out
+        };
+        next.enabled_skills = clean_list(next.enabled_skills);
+        next.composio_toolkits = clean_list(next.composio_toolkits);
         next
     }
+}
+
+/// A SKILL.md-compatible instruction set stored in the app data folder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Skill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 pub fn now_iso() -> String {

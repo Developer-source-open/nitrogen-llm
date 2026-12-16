@@ -64,6 +64,16 @@ pub enum Modal {
     Hf,
     Import,
     Settings,
+    Agent,
+    Skills,
+    Integrations,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveToolStep {
+    pub name: String,
+    pub output: String,
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +99,7 @@ pub struct Live {
     pub error: Option<ChatError>,
     pub cancelled: bool,
     pub save_error: Option<String>,
+    pub tool_steps: Vec<LiveToolStep>,
 }
 
 impl Default for Live {
@@ -115,6 +126,7 @@ impl Default for Live {
             error: None,
             cancelled: false,
             save_error: None,
+            tool_steps: Vec::new(),
         }
     }
 }
@@ -410,6 +422,11 @@ pub fn boot(ctx: AppCtx) {
         match call::<Bootstrap>("bootstrap", json!({})).await {
             Ok(boot) => {
                 ctx.settings.set(boot.settings.clone());
+                if boot.settings.agent_enabled && boot.settings.target.is_local() {
+                    ctx.settings.update(|s| s.agent_enabled = false);
+                    save_settings_now(ctx);
+                    show_notice(ctx, "Agent mode was turned off because the selected model is local. Agent mode needs a cloud model.");
+                }
                 ctx.chats.set(boot.chats.clone());
                 ctx.local_models.set(boot.local_models);
                 ctx.device_name.set(boot.device_name);
@@ -511,7 +528,17 @@ pub fn set_target(ctx: AppCtx, target: Target) {
         show_notice(ctx, "Stop the reply before switching models.");
         return;
     }
-    ctx.settings.update(|s| s.target = target);
+    let was_agent = ctx.settings.get_untracked().agent_enabled;
+    let going_local = target.is_local();
+    ctx.settings.update(|s| {
+        s.target = target;
+        if going_local {
+            s.agent_enabled = false;
+        }
+    });
+    if going_local && was_agent {
+        show_notice(ctx, "Agent mode turned off: local models run plain chat and cannot use agent tools.");
+    }
     ctx.modal.set(Modal::None);
     persist_settings(ctx);
     if ctx.modal.get_untracked() == Modal::None {
@@ -573,10 +600,15 @@ pub fn send_message(ctx: AppCtx) {
     ctx.input.set(String::new());
     ctx.active_chat.set(chat.clone());
     let settings = ctx.settings.get_untracked();
+    if settings.agent_enabled && settings.target.is_local() {
+        show_notice(ctx, "Agent mode needs a cloud model. Pick Auto route or a cloud model, or turn Agent off for local chat.");
+        return;
+    }
     begin_generation(ctx, chat, settings.target, settings.sampling);
 }
 
 fn begin_generation(ctx: AppCtx, chat: Chat, target: Target, sampling: Sampling) {
+    let agent = ctx.settings.get_untracked().agent_enabled && !target.is_local();
     ctx.pending_local.set(false);
     ctx.cancel_requested.set(false);
     ctx.live.set(fresh_live(ctx, &chat.id, &target));
@@ -585,7 +617,7 @@ fn begin_generation(ctx: AppCtx, chat: Chat, target: Target, sampling: Sampling)
     ctx.cursor.set(0);
     ctx.now_ms.set(bridge::now_ms());
     spawn_local(async move {
-        match call::<StreamStart>("stream_start", json!({ "chat": chat, "target": target, "sampling": sampling })).await {
+        match call::<StreamStart>("stream_start", json!({ "chat": chat, "target": target, "sampling": sampling, "agent": agent })).await {
             Ok(start) => {
                 let mut display = start.chat.clone();
                 display.messages.push(ChatMessage::new(Role::Assistant, ""));
@@ -703,6 +735,13 @@ async fn poll_loop(ctx: AppCtx, run_id: String) {
                         l.tokens_est = (l.chars as u32).div_ceil(4);
                     });
                 }
+                StreamEvent::Tool { name, output, ok, .. } => {
+                    ctx.live.update(|l| {
+                        l.tool_steps.push(LiveToolStep { name: name.clone(), output: output.clone(), ok: *ok });
+                        l.status_message = Some(format!("Running {name}…"));
+                    });
+                }
+                StreamEvent::ToolCalls { .. } => {}
                 StreamEvent::Done { provider, provider_name, model, finish_reason, usage, output_tokens_est } => {
                     ctx.live.update(|l| {
                         l.provider = provider.clone();
@@ -829,7 +868,10 @@ pub fn run_local_instead(ctx: AppCtx) {
     }
     let target = Target::Local { model: "builtin".to_string() };
     let sampling = ctx.settings.get_untracked().sampling;
-    ctx.settings.update(|s| s.target = target.clone());
+    ctx.settings.update(|s| {
+        s.target = target.clone();
+        s.agent_enabled = false;
+    });
     ctx.active_chat.set(chat.clone());
     persist_settings(ctx);
     begin_generation(ctx, chat, target, sampling);
@@ -911,7 +953,10 @@ pub fn apply_import_result(ctx: AppCtx, result: ImportResult, local_message: Str
     ctx.local_models.set(result.local_models);
     let local_mode = matches!(ctx.settings.get_untracked().target, Target::Local { .. });
     if force_local || local_mode {
-        ctx.settings.update(|s| s.target = Target::Local { model: id });
+        ctx.settings.update(|s| {
+            s.target = Target::Local { model: id };
+            s.agent_enabled = false;
+        });
         show_notice(ctx, local_message);
     } else if let Some(m) = result.cloud_match {
         ctx.settings.update(|s| s.target = Target::Cloud { provider: m.provider.clone(), model: m.model.clone() });

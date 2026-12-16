@@ -65,6 +65,10 @@ pub fn Instrument() -> impl IntoView {
                     }}
                 </p>
                 <div class="inst-kv">
+                    <span>"Agent"</span>
+                    <span>{move || if ctx.settings.get().agent_enabled { "on · cloud model + local tools" } else { "off · plain chat" }}</span>
+                </div>
+                <div class="inst-kv">
                     <span>"Local engine"</span>
                     <span>{move || format!("candle · {}", ctx.device_name.get())}</span>
                 </div>

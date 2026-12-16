@@ -402,7 +402,7 @@ fn family_prompt(messages: &[ChatMessage], model_name: &str) -> String {
     let lower = model_name.to_ascii_lowercase();
     if lower.contains("qwen") || lower.contains("smollm") || lower.contains("chatml") {
         let mut out = String::new();
-        for message in messages.iter().filter(|m| !m.content.is_empty() || m.role == Role::System) {
+        for message in messages.iter().filter(|m| m.role != Role::Tool && (!m.content.is_empty() || m.role == Role::System)) {
             out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", message.role.as_str(), message.content));
         }
         out.push_str("<|im_start|>assistant\n");
@@ -410,7 +410,7 @@ fn family_prompt(messages: &[ChatMessage], model_name: &str) -> String {
     }
     if lower.contains("llama-3") || lower.contains("llama3") || lower.contains("llama 3") {
         let mut out = String::from("<|begin_of_text|>");
-        for message in messages.iter().filter(|m| !m.content.is_empty() || m.role == Role::System) {
+        for message in messages.iter().filter(|m| m.role != Role::Tool && (!m.content.is_empty() || m.role == Role::System)) {
             out.push_str(&format!(
                 "<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>",
                 message.role.as_str(),
@@ -421,7 +421,7 @@ fn family_prompt(messages: &[ChatMessage], model_name: &str) -> String {
         return out;
     }
     let mut out = String::new();
-    for message in messages.iter().filter(|m| !m.content.is_empty() || m.role == Role::System) {
+    for message in messages.iter().filter(|m| m.role != Role::Tool && (!m.content.is_empty() || m.role == Role::System)) {
         out.push_str(&format!("### {}\n{}\n\n", message.role.as_str(), message.content));
     }
     out.push_str("### assistant\n");
@@ -434,7 +434,7 @@ fn build_prompt(messages: &[ChatMessage], tokenizer_config: Option<&str>, model_
             if let Some(template) = config.get("chat_template").and_then(Value::as_str) {
                 let msgs: Vec<Value> = messages
                     .iter()
-                    .filter(|m| !m.content.is_empty() || m.role == Role::System)
+                    .filter(|m| m.role != Role::Tool && (!m.content.is_empty() || m.role == Role::System))
                     .map(|m| json!({"role": m.role.as_str(), "content": m.content}))
                     .collect();
                 let bos = string_field(&config, "bos_token").unwrap_or_default();

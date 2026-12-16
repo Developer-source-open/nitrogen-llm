@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::types::{ChatRequest, StreamEvent, Usage};
+use crate::types::{ChatMessage, ChatRequest, Role, StreamEvent, ToolCall, Usage};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(75);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -38,13 +38,39 @@ pub fn estimate_tokens(chars: usize) -> u32 {
     }
 }
 
+fn wire_message(message: &ChatMessage) -> Option<Value> {
+    match message.role {
+        Role::Tool => Some(json!({
+            "role": "tool",
+            "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+            "content": message.content,
+        })),
+        Role::Assistant if !message.tool_calls.is_empty() => {
+            let calls: Vec<Value> = message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": { "name": call.name, "arguments": call.arguments },
+                    })
+                })
+                .collect();
+            Some(json!({
+                "role": "assistant",
+                "content": if message.content.is_empty() { Value::Null } else { json!(message.content) },
+                "tool_calls": calls,
+            }))
+        }
+        _ if message.content.is_empty() && message.role != Role::System => None,
+        _ => Some(json!({ "role": message.role.as_str(), "content": message.content })),
+    }
+}
+
 pub fn build_body(model: &str, req: &ChatRequest, extra: Option<Value>) -> Value {
     let sampling = req.sampling.clamped();
-    let messages: Vec<Value> = req
-        .wire_messages()
-        .into_iter()
-        .map(|m| json!({ "role": m.role.as_str(), "content": m.content }))
-        .collect();
+    let messages: Vec<Value> = req.messages.iter().filter_map(wire_message).collect();
     let mut body = json!({
         "model": model,
         "messages": messages,
@@ -55,6 +81,23 @@ pub fn build_body(model: &str, req: &ChatRequest, extra: Option<Value>) -> Value
     // 0 = no app-side output cap; omit max_tokens so the provider's own limit applies.
     if sampling.max_tokens > 0 {
         body["max_tokens"] = json!(sampling.max_tokens);
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = json!(tools);
     }
     if let Some(Value::Object(extra)) = extra {
         if let Some(obj) = body.as_object_mut() {
@@ -188,6 +231,44 @@ struct Accum {
     content_chars: usize,
     reasoning_chars: usize,
     reasoning_announced: bool,
+    tool_calls: Vec<ToolCall>,
+}
+
+const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
+
+fn merge_tool_call_delta(part: &Value, acc: &mut Vec<ToolCall>) {
+    let Some(calls) = part.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    for (position, call) in calls.iter().enumerate() {
+        let raw_index = call.get("index").and_then(Value::as_u64).unwrap_or(position as u64);
+        if raw_index >= MAX_TOOL_CALLS_PER_RESPONSE as u64 {
+            continue;
+        }
+        let index = raw_index as usize;
+        if acc.len() <= index {
+            acc.resize_with(index + 1, || ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
+        }
+        let slot = &mut acc[index];
+        if let Some(id) = call.get("id").and_then(Value::as_str) {
+            if !id.is_empty() && slot.id.is_empty() {
+                slot.id = id.to_string();
+            }
+        }
+        let function = call.get("function");
+        if let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) {
+            if !name.is_empty() && slot.name.is_empty() {
+                slot.name = name.to_string();
+            }
+        }
+        if let Some(arguments) = function.and_then(|f| f.get("arguments")) {
+            match arguments {
+                Value::String(fragment) => slot.arguments.push_str(fragment),
+                Value::Null => {}
+                other => slot.arguments.push_str(&other.to_string()),
+            }
+        }
+    }
 }
 
 fn parse_usage(value: &Value) -> Option<Usage> {
@@ -230,6 +311,7 @@ async fn process_payload(
         for choice in choices {
             let part = choice.get("delta").or_else(|| choice.get("message"));
             if let Some(part) = part {
+                merge_tool_call_delta(part, &mut acc.tool_calls);
                 let text = content_text(part.get("content").unwrap_or(&Value::Null));
                 if !text.is_empty() {
                     acc.content_chars += text.chars().count();
@@ -322,6 +404,20 @@ async fn emit_done(
     acc: &Accum,
 ) -> Result<(), CoreError> {
     let est = estimate_tokens(acc.content_chars + acc.reasoning_chars);
+    let calls: Vec<ToolCall> = acc
+        .tool_calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| !call.name.trim().is_empty())
+        .map(|(index, call)| ToolCall {
+            id: if call.id.is_empty() { format!("call_{index}") } else { call.id.clone() },
+            name: call.name.clone(),
+            arguments: if call.arguments.trim().is_empty() { "{}".to_string() } else { call.arguments.clone() },
+        })
+        .collect();
+    if !calls.is_empty() {
+        emit(tx, cancel, StreamEvent::ToolCalls { calls }).await?;
+    }
     emit(
         tx,
         cancel,
@@ -474,6 +570,7 @@ mod tests {
         ChatRequest {
             messages: vec![ChatMessage::new(Role::User, "hi")],
             sampling: Sampling { temperature: 0.7, top_p: 0.9, max_tokens },
+            tools: Vec::new(),
         }
     }
 
@@ -483,5 +580,64 @@ mod tests {
         assert!(body.get("max_tokens").is_none());
         let explicit = build_body("m", &request(77), None);
         assert_eq!(explicit["max_tokens"], json!(77));
+    }
+
+    #[test]
+    fn tool_calls_and_tool_results_use_openai_wire_shape() {
+        let mut req = request(0);
+        req.tools.push(crate::types::ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        });
+        req.messages.push(ChatMessage::with_tool_calls(
+            "",
+            vec![ToolCall { id: "call_1".into(), name: "read_file".into(), arguments: "{\"path\":\"a.txt\"}".into() }],
+        ));
+        req.messages.push(ChatMessage::tool_result("call_1", "hello"));
+        let body = build_body("m", &req, None);
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+        let assistant = &body["messages"][1];
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
+        assert_eq!(assistant["tool_calls"][0]["function"]["name"], "read_file");
+        assert!(assistant["content"].is_null());
+        let tool = &body["messages"][2];
+        assert_eq!(tool["role"], "tool");
+        assert_eq!(tool["tool_call_id"], "call_1");
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn tool_call_deltas_merge_arguments_across_chunks() {
+        let mut acc = Vec::new();
+        merge_tool_call_delta(
+            &json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{\"pa"}}]}),
+            &mut acc,
+        );
+        merge_tool_call_delta(
+            &json!({"tool_calls": [{"index": 0, "function": {"arguments": "th\":\"a.txt\"}"}}]}),
+            &mut acc,
+        );
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc[0].id, "c1");
+        assert_eq!(acc[0].name, "read_file");
+        assert_eq!(acc[0].arguments, "{\"path\":\"a.txt\"}");
+    }
+
+    #[test]
+    fn tool_call_deltas_ignore_out_of_range_indices() {
+        let mut acc = Vec::new();
+        merge_tool_call_delta(
+            &json!({"tool_calls": [{"index": 999999999, "id": "huge", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            &mut acc,
+        );
+        assert!(acc.is_empty());
+        merge_tool_call_delta(
+            &json!({"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "list_files", "arguments": "{}"}}]}),
+            &mut acc,
+        );
+        assert_eq!(acc.len(), 2);
+        assert!(acc[0].id.is_empty());
+        assert_eq!(acc[1].id, "c2");
     }
 }

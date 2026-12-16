@@ -6,7 +6,8 @@ use serde::Serialize;
 
 use crate::error::CoreError;
 
-pub use nitrogen_types::{now_iso, title_from_prompt, Chat, Settings, ThemePref};
+pub use nitrogen_types::{now_iso, title_from_prompt, Chat, Settings, Skill, ThemePref};
+use serde::Deserialize;
 
 #[derive(Debug, Clone)]
 pub struct DataStore {
@@ -44,6 +45,18 @@ impl DataStore {
         self.root.join("models.json")
     }
 
+    pub fn skills_dir(&self) -> PathBuf {
+        self.root.join("skills")
+    }
+
+    fn composio_key_path(&self) -> PathBuf {
+        self.root.join("composio.key")
+    }
+
+    fn integrations_path(&self) -> PathBuf {
+        self.root.join("integrations.json")
+    }
+
     fn settings_path(&self) -> PathBuf {
         self.root.join("settings.json")
     }
@@ -51,7 +64,115 @@ impl DataStore {
     fn ensure(&self) -> Result<(), CoreError> {
         fs::create_dir_all(self.chats_dir())?;
         fs::create_dir_all(self.models_dir())?;
+        let skills = self.skills_dir();
+        let seed = !skills.exists();
+        fs::create_dir_all(&skills)?;
+        if seed {
+            crate::skills::seed_bundled(&skills)?;
+        }
         Ok(())
+    }
+
+    pub fn list_skills(&self) -> Vec<Skill> {
+        crate::skills::list_skills(&self.skills_dir())
+    }
+
+    pub fn enabled_skills(&self, ids: &[String]) -> Vec<Skill> {
+        crate::skills::enabled_skills(&self.skills_dir(), ids)
+    }
+
+    pub fn save_skill(&self, name: &str, description: &str, instructions: &str) -> Result<Skill, CoreError> {
+        crate::skills::save_skill(&self.skills_dir(), name, description, instructions)
+    }
+
+    pub fn delete_skill(&self, id: &str) -> Result<(), CoreError> {
+        crate::skills::delete_skill(&self.skills_dir(), id)
+    }
+
+    /// BYO Composio key, stored only in the local app-data folder with owner-only permissions on Unix.
+    pub fn load_composio_key(&self) -> Option<String> {
+        let text = fs::read_to_string(self.composio_key_path()).ok()?;
+        let key = text.trim().to_string();
+        if key.is_empty() {
+            None
+        } else {
+            Some(key)
+        }
+    }
+
+    pub fn save_composio_key(&self, key: &str) -> Result<(), CoreError> {
+        let clean = key.trim();
+        if clean.is_empty() || clean.len() > 512 || !clean.chars().all(|c| c.is_ascii_graphic()) {
+            return Err(CoreError::InvalidInput(
+                "Enter a valid Composio API key (printable ASCII, no spaces).".to_string(),
+            ));
+        }
+        let path = self.composio_key_path();
+        let tmp = path.with_extension("key.tmp");
+        let write_result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                file.write_all(clean.as_bytes())?;
+                file.sync_all()?;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp, clean)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(first) = fs::rename(&tmp, &path) {
+            if path.exists() {
+                fs::remove_file(&path)?;
+                fs::rename(&tmp, &path).map_err(|_| first)?;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(first.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clear_composio_key(&self) -> Result<(), CoreError> {
+        match fs::remove_file(self.composio_key_path()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Stable app-generated user id for Composio; never derived from a name or email.
+    pub fn composio_user_id(&self) -> Result<String, CoreError> {
+        #[derive(Serialize, Deserialize, Default)]
+        struct IntegrationsFile {
+            #[serde(default)]
+            user_id: String,
+        }
+        let path = self.integrations_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(file) = serde_json::from_str::<IntegrationsFile>(&text) {
+                let id = file.user_id.trim();
+                if validate_file_id(id).is_ok() {
+                    return Ok(id.to_string());
+                }
+            }
+        }
+        let id = format!("nitrogen-{}", uuid::Uuid::new_v4().simple());
+        write_json_atomic(&path, &IntegrationsFile { user_id: id.clone() })?;
+        Ok(id)
     }
 
     pub fn load_settings(&self) -> Settings {
@@ -191,6 +312,22 @@ mod tests {
         assert_eq!(listed[0].id, chat.id);
         store.delete_chat(&chat.id).unwrap();
         assert!(store.list_chats().is_empty());
+    }
+
+    #[test]
+    fn composio_key_is_stored_locally_and_user_id_is_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::at(dir.path().to_path_buf()).unwrap();
+        assert!(store.load_composio_key().is_none());
+        assert!(store.save_composio_key("bad key with spaces").is_err());
+        assert!(store.save_composio_key("ak_test_12345").is_ok());
+        assert_eq!(store.load_composio_key().as_deref(), Some("ak_test_12345"));
+        let first = store.composio_user_id().unwrap();
+        assert_eq!(first, store.composio_user_id().unwrap());
+        assert!(!first.contains('@'));
+        store.clear_composio_key().unwrap();
+        assert!(store.load_composio_key().is_none());
+        assert_eq!(store.list_skills().len(), 3);
     }
 
     #[test]

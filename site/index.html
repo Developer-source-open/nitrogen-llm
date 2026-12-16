@@ -9,7 +9,7 @@
     <title>Nitrogen LLM — Downloads</title>
     <meta
       name="description"
-      content="Download Nitrogen LLM for macOS, Windows, or Linux. A free, keyless LLM chat app with an in-process local engine."
+      content="Download Nitrogen LLM for macOS, Windows, or Linux. A free, keyless LLM chat app with an in-process local engine and an optional cloud-model agent mode with skills and Composio integrations."
     />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon.png" />
@@ -22,7 +22,7 @@
           <img src="/favicon.svg" width="26" height="26" alt="" />
           <span>Nitrogen LLM</span>
         </a>
-        <p class="release">Desktop builds <span>v0.2.0</span></p>
+        <p class="release">Desktop builds <span>v0.3.0</span></p>
       </header>
 
       <main>
@@ -40,8 +40,10 @@
             <p class="lead">Chat without an account, a key, or a meter.</p>
             <p class="body">
               A desktop app for macOS, Windows, and Linux. Free public cloud routes and an
-              in-process local engine are built in. Pick your installer below. The app sets no
-              limit on requests, tokens, or chat history.
+              in-process local engine are built in. Turn on Agent mode to let a cloud model use
+              files in a workspace you choose, skills, and optional Composio integrations with
+              your own key. Pick your installer below. The app sets no limit on requests, tokens,
+              or chat history.
             </p>
           </div>
         </section>
@@ -57,21 +59,21 @@
                 <div class="build-copy">
                   <p class="build-name">Apple Silicon <span class="arch">arm64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.2.0_macos_aarch64.dmg</code>
+                    <code>nitrogen-llm_0.3.0_macos_aarch64.dmg</code>
                     <span class="size">6.9 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.2.0_macos_aarch64.dmg" download>Download .dmg</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.3.0_macos_aarch64.dmg" download>Download .dmg</a>
               </li>
               <li class="build">
                 <div class="build-copy">
                   <p class="build-name">Intel <span class="arch">x86_64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.2.0_macos_x64.dmg</code>
+                    <code>nitrogen-llm_0.3.0_macos_x64.dmg</code>
                     <span class="size">7.5 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.2.0_macos_x64.dmg" download>Download .dmg</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.3.0_macos_x64.dmg" download>Download .dmg</a>
               </li>
             </ul>
           </div>
@@ -86,11 +88,11 @@
                 <div class="build-copy">
                   <p class="build-name">Windows <span class="arch">x86_64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.2.0_windows_x64.msi</code>
+                    <code>nitrogen-llm_0.3.0_windows_x64.msi</code>
                     <span class="size">8.2 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.2.0_windows_x64.msi" download>Download .msi</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.3.0_windows_x64.msi" download>Download .msi</a>
               </li>
             </ul>
           </div>
@@ -105,21 +107,21 @@
                 <div class="build-copy">
                   <p class="build-name">Linux <span class="arch">x86_64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.2.0_linux_amd64.deb</code>
+                    <code>nitrogen-llm_0.3.0_linux_amd64.deb</code>
                     <span class="size">7.9 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.2.0_linux_amd64.deb" download>Download .deb</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.3.0_linux_amd64.deb" download>Download .deb</a>
               </li>
               <li class="build">
                 <div class="build-copy">
                   <p class="build-name">Linux <span class="arch">arm64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.2.0_linux_arm64.deb</code>
+                    <code>nitrogen-llm_0.3.0_linux_arm64.deb</code>
                     <span class="size">7.4 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.2.0_linux_arm64.deb" download>Download .deb</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.3.0_linux_arm64.deb" download>Download .deb</a>
               </li>
             </ul>
           </div>
@@ -132,13 +134,16 @@
             <ul>
               <li><strong>macOS:</strong> try to open the app, then go to System Settings → Privacy &amp; Security and click Open Anyway. On macOS 14 and older, right-click the app and choose Open. Later launches open normally.</li>
               <li><strong>Windows:</strong> on the SmartScreen prompt, choose More info, then Run anyway.</li>
-              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.2.0_linux_amd64.deb</code> (use the arm64 file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship. The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0 boards such as Raspberry Pi 4 may not run it.</li>
+              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.3.0_linux_amd64.deb</code> (use the arm64 file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship. The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0 boards such as Raspberry Pi 4 may not run it.</li>
             </ul>
           </article>
           <article class="note">
             <h2>What is inside</h2>
             <ul>
               <li>Free keyless cloud routes: Kilo Gateway, OVHcloud AI Endpoints, and AI Horde, with automatic failover before the first token.</li>
+              <li>Agent mode: a cloud model uses workspace tools on your computer (list, read, and optionally write files), enabled skills, and Composio integration tools. Agent mode never downloads a model; local models stay plain chat without tools.</li>
+              <li>Skills: SKILL.md-compatible instructions stored in your app-data folder, with bundled starter skills and custom skills you can create, enable, or delete.</li>
+              <li>Composio integrations (bring your own key): connect apps through your own Composio account, enable toolkits for the agent, and connect accounts through Composio connect links. The key is stored only on your computer.</li>
               <li>An in-process local engine with candle. GGUF and safetensors models, plus a built-in SmolLM2 135M model that downloads about 105 MB on its first run.</li>
               <li>Hugging Face search, model import, and an optional OpenAI-compatible endpoint on <code>127.0.0.1:11435</code>. In local mode imported and Hub models run in-process; in cloud mode Nitrogen routes to a matching hosted model when a live provider lists one, and never uploads local files.</li>
               <li>Chats and settings stored as plain JSON files in your app-data folder. No account, no telemetry, no database.</li>
@@ -148,6 +153,7 @@
             <h2>Limits</h2>
             <p>Nitrogen sets no limit on requests, output tokens, or chat history. Every cloud turn sends the full conversation, and the app omits the output token cap unless you set one.</p>
             <p>The free cloud providers are shared services with their own rate limits, queues, and context windows. The local engine has a fixed context window (4,096 tokens for Llama GGUF models, 8,192 for Qwen2 GGUF and safetensors models); when a chat is longer, it drops the oldest tokens and says so in the app. Local model speed depends on your CPU, GPU, and RAM.</p>
+            <p>Agent mode needs a cloud model that supports tool calling, allows up to 12 model rounds per message, and buffers each round. Workspace tools are limited to the folder you choose; file writes are off by default, and Nitrogen's own app data folder is always blocked. Composio is a third-party service with its own account, pricing, and limits; Nitrogen does not include a Composio key. Composio external actions are off by default (read-only-looking tools only) until you enable them in Agent settings.</p>
           </article>
         </section>
 
@@ -162,23 +168,23 @@
             </p>
             <ul class="sums">
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.2.0_macos_aarch64.dmg</span>
+                <span class="sum-file">nitrogen-llm_0.3.0_macos_aarch64.dmg</span>
                 <span class="sum-hash">4884aee1c67637f62cc1b1b2d447e82747a8288d258af1439053b0f2ff41c9cd</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.2.0_macos_x64.dmg</span>
+                <span class="sum-file">nitrogen-llm_0.3.0_macos_x64.dmg</span>
                 <span class="sum-hash">f26d515688ee9136c89e316e2a44742b68b9ff58662d587f5d5e3097399eb20d</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.2.0_windows_x64.msi</span>
+                <span class="sum-file">nitrogen-llm_0.3.0_windows_x64.msi</span>
                 <span class="sum-hash">c02d332deb2278999c9140d71327ab4119a623fba4ba8134614cb9817a5f860d</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.2.0_linux_amd64.deb</span>
+                <span class="sum-file">nitrogen-llm_0.3.0_linux_amd64.deb</span>
                 <span class="sum-hash">69046fc470cd44c758f00f9504e2f495ea57840856e9a5f2b758254a4e6e5800</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.2.0_linux_arm64.deb</span>
+                <span class="sum-file">nitrogen-llm_0.3.0_linux_arm64.deb</span>
                 <span class="sum-hash">46a197d3eea0c42c3024bbdea38ea0051c99e38dadf20b37b9c092ccad07e8c0</span>
               </li>
             </ul>
@@ -187,8 +193,8 @@
       </main>
 
       <footer class="footer">
-        <p>Nitrogen LLM v0.2.0 · MIT licence · Built with Rust, Tauri, and Leptos.</p>
-        <p>No account. No key. No telemetry.</p>
+        <p>Nitrogen LLM v0.3.0 · MIT licence · Built with Rust, Tauri, and Leptos.</p>
+        <p>No Nitrogen account. No key needed for cloud chat. No telemetry.</p>
       </footer>
     </div>
   </body>

@@ -82,6 +82,39 @@ pub enum DropEventDto {
     Leave,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ConnectedAccountDto {
+    pub id: String,
+    pub toolkit: String,
+    pub status: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ComposioStatusDto {
+    pub has_key: bool,
+    pub accounts: Vec<ConnectedAccountDto>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ComposioToolkitDto {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub tools_count: u64,
+    pub no_auth: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ConnectLinkDto {
+    pub toolkit: String,
+    pub redirect_url: String,
+    pub expires_at: String,
+}
+
 /// Display-only subset of the core `ModelEntry`; unknown fields are ignored.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModelEntry {
