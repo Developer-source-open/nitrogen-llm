@@ -130,9 +130,9 @@
             <h2>First launch</h2>
             <p>The builds are unsigned, so the OS will show a warning the first time you open the app.</p>
             <ul>
-              <li><strong>macOS:</strong> right-click the app, then choose Open. Later launches open normally.</li>
+              <li><strong>macOS:</strong> try to open the app, then go to System Settings → Privacy &amp; Security and click Open Anyway. On macOS 14 and older, right-click the app and choose Open. Later launches open normally.</li>
               <li><strong>Windows:</strong> on the SmartScreen prompt, choose More info, then Run anyway.</li>
-              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.1.0_linux_amd64.deb</code>. The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship.</li>
+              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.1.0_linux_amd64.deb</code> (use the arm64 file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship. The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0 boards such as Raspberry Pi 4 may not run it.</li>
             </ul>
           </article>
           <article class="note">
@@ -147,7 +147,7 @@
           <article class="note">
             <h2>Limits</h2>
             <p>Nitrogen sets no limit on requests, output tokens, or chat history. Every cloud turn sends the full conversation, and the app omits the output token cap unless you set one.</p>
-            <p>The free cloud providers are shared services with their own rate limits, queues, and context windows. Local model speed depends on your CPU, GPU, and RAM.</p>
+            <p>The free cloud providers are shared services with their own rate limits, queues, and context windows. The local engine has a fixed context window (4,096 tokens for Llama GGUF models, 8,192 for Qwen2 GGUF and safetensors models); when a chat is longer, it drops the oldest tokens and says so in the app. Local model speed depends on your CPU, GPU, and RAM.</p>
           </article>
         </section>
 

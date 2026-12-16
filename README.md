@@ -28,7 +28,7 @@ Prebuilt installers for tagged releases are built by `.github/workflows/release.
 | Windows | `x86_64` | `.msi` |
 | Linux | `x86_64`, `arm64` | `.deb` |
 
-The builds are unsigned unless the repository adds signing secrets; expect the usual OS warning on first launch (on macOS: right-click → Open; on Windows: More info → Run anyway).
+The builds are unsigned unless the repository adds signing secrets; expect the usual OS warning on first launch. On macOS 15 and newer, try to open the app, then go to System Settings → Privacy & Security and click Open Anyway. On macOS 14 and older, right-click the app and choose Open. On Windows, choose More info → Run anyway. The Linux arm64 build needs a CPU with ARMv8.2 FP16 (see [Honest limits](#honest-limits)).
 
 ### Build from source
 
@@ -152,6 +152,7 @@ To add or replace a provider, implement `Provider` and add it to `builtin_provid
 - **The localhost endpoint binds to loopback only.** It checks the `Host` header and rejects non-loopback hosts. It has no authentication, by design; anything that can reach `127.0.0.1` on your machine can use it while enabled.
 - **No streaming for non-streaming endpoint requests.** `/v1/chat/completions` with `stream: false` waits for the full reply.
 - **No app-side limits.** Nitrogen adds no request quota, usage limit, rate limit, metering, or history truncation to cloud chat, and sends the full conversation on every turn. It never switches away from a cloud model mid-answer. The limits listed above belong to the third-party providers and your own hardware; the providers' rate limits, queues and context windows still apply.
+- **Linux arm64 needs FP16.** The arm64 `.deb` is compiled with the `fp16` target feature because candle's `gemm-common` requires it (see `.cargo/config.toml`). It runs on ARMv8.2+ CPUs such as Raspberry Pi 5, Graviton, or recent Snapdragon chips, and may crash with an illegal instruction on older ARMv8.0 boards such as Raspberry Pi 4. Use the amd64 build on x86_64 machines.
 - **Unsigned builds.** CI produces unsigned installers unless signing credentials are configured.
 
 ## Hugging Face browser
