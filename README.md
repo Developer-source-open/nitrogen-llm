@@ -1,0 +1,249 @@
+# Nitrogen LLM
+
+A free, keyless LLM chat app written in Rust. Open the window and type. No account, no API key, no install of Python/Ollama/llama.cpp, and no quota or meter in our code.
+
+Nitrogen calls free, anonymous public inference routes by default. If those routes are down or the model you picked is not hosted on them, you can run a model in-process on your own machine with [candle](https://github.com/huggingface/candle). The local engine is compiled into the app; weights download on demand and stay in your app-data folder.
+
+The whole codebase is Rust: [Tauri 2](https://tauri.app) shell, [Leptos 0.8](https://leptos.dev) WASM UI, and a shared core crate.
+
+## What it does
+
+- **Cloud by default.** A small automatic router tries live keyless providers in order. It fails over only before the first visible token. After text starts streaming, it finishes or fails on that route; it never silently switches mid-answer.
+- **Live status.** Provider, exact model, queue position (AI Horde), tokens per second, latency to first token, final latency and token counts are shown as they happen. Limits stated by each provider are shown in the UI as operator limits, not hidden.
+- **Hugging Face Hub browser.** Search public models without a token, filter to GGUF, inspect files and tags, see whether a live cloud route serves the model, and use it or run it locally when the format is supported.
+- **Model import.** Register a `.gguf` or `.safetensors` file from disk, or a public Hugging Face repo id, under a name. Local files are validated (GGUF header/metadata or safetensors header + `config.json`) before registration. Drag a file onto the window to start an import.
+- **Local fallback that you choose.** When every cloud route fails or is unavailable, Nitrogen says so and offers to run a small built-in model locally (SmolLM2-135M-Instruct, GGUF, about 105 MB). It never switches silently. AI Horde queue waits show the queue position and offer the same switch.
+- **Candle in-process engine.** CPU by default. Optional Cargo features: `metal`, `cuda`, `accelerate`. See [Honest limits](#honest-limits).
+- **Optional localhost endpoint.** An OpenAI-compatible server on `127.0.0.1` (default port `11435`, off until you enable it) with `/v1/models` and `/v1/chat/completions`, streaming and non-streaming. No key.
+- **Plain files.** Chats, settings and the model registry are JSON files in your OS app-data folder. Settings shows the exact path. No database. No telemetry.
+- **UI.** A lab-instrument / field-notebook layout: warm paper or near-black theme, one vermilion signal accent, Literata for prose and IBM Plex Mono for metadata, both bundled under the SIL OFL. Left rail for threads and models, document-style reading column (no chat bubbles), right instrument panel for the live readout and sampling controls. `Cmd/Ctrl-K` opens the command palette.
+
+## Install
+
+Prebuilt installers for tagged releases are built by `.github/workflows/release.yml` and published on the download page at **https://nitrogen-llm.vercel.app** and on the GitHub Releases page:
+
+| OS | Architectures | Artifact |
+| --- | --- | --- |
+| macOS | Apple Silicon (`arm64`), Intel (`x86_64`) | `.dmg` |
+| Windows | `x86_64` | `.msi` |
+| Linux | `x86_64`, `arm64` | `.deb` |
+
+The builds are unsigned unless the repository adds signing secrets; expect the usual OS warning on first launch (on macOS: right-click → Open; on Windows: More info → Run anyway).
+
+### Build from source
+
+Prerequisites: Rust stable, the `wasm32-unknown-unknown` target, and [Trunk](https://trunkrs.dev) 0.22+. Linux also needs the Tauri system libraries (see `.github/workflows/ci.yml` for the exact package list).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked   # or: brew install trunk
+
+git clone <this repository>
+cd nitrogen-llm
+cargo build --release
+```
+
+The app binary is `target/release/nitrogen` (macOS: `target/release/bundle/macos/Nitrogen LLM.app` after `cargo tauri build`). The app crate's `build.rs` runs `trunk build --release` for `crates/app/ui`; installers are built with [Tauri CLI 2](https://tauri.app/start/):
+
+```sh
+cargo install tauri-cli --version "^2" --locked
+cargo tauri build            # run from crates/app, or pass --config crates/app/tauri.conf.json
+```
+
+Run the app during development:
+
+```sh
+cargo run --release -p nitrogen-app
+```
+
+Run the tests:
+
+```sh
+cargo test
+```
+
+This runs the shared types, core provider/runtime/endpoint/import tests. The local built-in model smoke test downloads about 105 MB and is ignored by default:
+
+```sh
+NITROGEN_TEST_DATA=/tmp/nitrogen-local-smoke \
+  cargo test -p nitrogen-core --test import local_target_streams -- --ignored --nocapture
+```
+
+## Download page
+
+**https://nitrogen-llm.vercel.app** is a static, download-only page hosted on Vercel. It has no backend, no API functions, and no web chat. Installers live under `site/downloads/` and are served directly from the same origin.
+
+After a tagged release finishes, copy the installers from the GitHub release into `site/downloads/` using the file names shown in `site/index.html`, fill in their sizes and SHA-256 checksums in `site/index.html`, and deploy the `site/` folder:
+
+```sh
+vercel deploy site --prod --yes --project nitrogen-llm
+```
+
+Installer binaries are not committed to git; `site/downloads/` is ignored.
+
+## Quickstart
+
+1. Launch Nitrogen. The first window opens on a new thread with the automatic cloud route selected.
+2. Type a message and press `Enter` (`Shift+Enter` for a newline). The reading column streams tokens with a cancel button in the composer.
+3. The right instrument panel shows the route that actually served the reply, the exact model name, tokens per second, time to first token, total latency and token count.
+4. The route list on the empty screen and the Models modal show which providers answered, what each returned, and the operator-stated limits.
+5. Click **Models** in the rail, or press `Cmd/Ctrl-K` and type `model`, to pick a specific cloud model or a local model.
+6. If no cloud route can answer, the error panel states what each route returned and offers **Run built-in model locally**. Nothing runs locally until you click it, except when you already selected a local model.
+
+Keyboard shortcuts:
+
+| Shortcut | Action |
+| --- | --- |
+| `Cmd/Ctrl-K` | Command palette: switch model, import, Hugging Face browser, settings, theme |
+| `Cmd/Ctrl-N` | New thread |
+| `Enter` / `Shift+Enter` | Send / newline |
+| `Esc` | Close a dialog or the palette |
+| `↑` `↓` then `Enter` | Move through palette results |
+
+## How providers and fallback work
+
+Cloud providers sit behind one `Provider` trait in `crates/core/src/providers/mod.rs`:
+
+```rust
+#[async_trait]
+pub trait Provider: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn default_model(&self) -> &'static str;
+    fn note(&self) -> &'static str; // honest operator-stated limits
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, CoreError>;
+    async fn chat(&self, model: &str, request: &ChatRequest, tx: mpsc::Sender<StreamEvent>, cancel: CancellationToken) -> Result<(), CoreError>;
+}
+```
+
+Built-in order for **Auto route**:
+
+1. **Kilo Gateway** — `https://ai-gateway.kilo.ai/api/v1`, default `kilo-auto/free`. Free models only, no key. Kilo states a limit of roughly 200 anonymous requests per hour per IP; availability and upstream logging policies rotate.
+2. **OVHcloud AI Endpoints** — `https://oai.endpoints.kepler.ai.cloud.ovh.net/v1`, default `Meta-Llama-3_3-70B-Instruct`. Anonymous EU lane, roughly 2 requests per minute per IP and model; 429s can come early when the shared limit is busy.
+3. **AI Horde** — `https://oai.aihorde.net/v1`, default `koboldcpp/Llama-3.2-3B-Instruct`. Volunteer workers with a public queue. The app uses AI Horde's documented public anonymous key `0000000000`; it is a public placeholder, not an account or secret. Anonymous requests get the lowest queue priority. The UI shows queue position and estimated wait while waiting.
+
+The default order is Kilo → OVHcloud → AI Horde. A dead provider can be replaced or reordered in `builtin_providers()` without touching the UI, the local engine or the store.
+
+The runtime (`crates/core/src/runtime.rs`) tries providers in order and records every failed attempt. It only fails over while no visible text has been streamed. If a route has already emitted a delta, an error ends the turn on that route and the failure panel says which route failed. `Queue` events from AI Horde are shown as a queue position, with an offer to switch to the local model. When a specific cloud model is selected, the runtime tries only the provider that owns it; if that provider cannot serve it, the app says so plainly and offers the local fallback.
+
+To add or replace a provider, implement `Provider` and add it to `builtin_providers()`. OpenAI-compatible routes can reuse `providers/openai_compat.rs`.
+
+### Where models come from and where they run
+
+- **Cloud models** are fetched on demand from each provider's `/models` endpoint. Nothing is downloaded to your machine.
+- **The built-in local model** is `bartowski/SmolLM2-135M-Instruct-GGUF` / `SmolLM2-135M-Instruct-Q4_K_M.gguf` with the tokenizer from `HuggingFaceTB/SmolLM2-135M-Instruct`. Its weights download on the first local run and stay cached.
+- **Imported and HF-browser models** run through the same in-process candle engine. Cloud providers cannot see local files; for those models the app says so and runs them locally.
+
+### Local engine support
+
+- **GGUF:** quantized `llama` and `qwen2` architectures through `candle-transformers`. Other architectures are rejected at load time with a clear message.
+- **safetensors:** Llama-family checkpoints with `config.json` (`model_type: "llama"`). Local files need `config.json` and `tokenizer.json` next to the weights (or a tokenizer repo entered in the import dialog). Hugging Face repos with sharded safetensors are supported; a single local shard is not. Weights are memory-mapped as F32, so large F32 checkpoints need a lot of RAM.
+- Chat prompts use the tokenizer's `chat_template` from `tokenizer_config.json` when present; otherwise a small built-in template for ChatML, Llama 3 or a generic format is used.
+- The local context window is capped (4,096 tokens for Llama GGUF, 8,192 for Qwen2 GGUF and safetensors). When a prompt exceeds it, the oldest tokens are dropped and the UI reports that.
+
+### Honest limits
+
+- **Free routes are shared and can disappear.** Kilo, OVHcloud and AI Horde are third-party services. They can change URLs, models, rate limits, logging policies or access rules at any time. A route marked "unreachable" in the app is dead until fixed or replaced. We do not control these services and do not promise "unlimited" capacity.
+- **Queue waits can be long.** AI Horde anonymous priority is the lowest. Nitrogen shows the queue position and estimated wait and lets you switch to local; it does not hide the wait.
+- **Local inference is limited by your machine.** CPU is the default. `Cargo.toml` exposes `metal`, `cuda` and `accelerate` features for candle 0.11.1; build with e.g. `cargo build --release -p nitrogen-app --features nitrogen-core/metal`. There is no Vulkan feature in candle 0.11.1, so no Vulkan option is offered. `metal` and `cuda` need supported hardware and toolchains; the code falls back to CPU if the device does not open. CUDA builds need a CUDA toolkit; this repository's CI builds the CPU configuration only.
+- **No tokenizer = no local run.** GGUF files do not contain a tokenizer. Nitrogen looks for `tokenizer.json` beside a local file, asks for a tokenizer repo if needed, or uses the repo's tokenizer/base model on Hugging Face. Gated repositories cannot be used because Nitrogen never asks for a token.
+- **Hugging Face validation is shallow for remote repos.** For a repo, the app checks metadata, files and tokenizer availability, and checks GGUF architecture only when the weights first load. A remote repo can still fail on first run (unsupported architecture, broken file, etc.).
+- **Cloud match is exact-ish.** The HF browser lists a cloud match only when a live provider catalog contains a model id that clearly corresponds to the repo (see `hf_match` in `crates/core/src/hf.rs`). Many models on the Hub are not on any free keyless route; the app says so.
+- **The localhost endpoint binds to loopback only.** It checks the `Host` header and rejects non-loopback hosts. It has no authentication, by design; anything that can reach `127.0.0.1` on your machine can use it while enabled.
+- **No streaming for non-streaming endpoint requests.** `/v1/chat/completions` with `stream: false` waits for the full reply.
+- **No app-side limits.** Nitrogen adds no request quota, usage limit, rate limit, metering, or history truncation to cloud chat, and sends the full conversation on every turn. It never switches away from a cloud model mid-answer. The limits listed above belong to the third-party providers and your own hardware; the providers' rate limits, queues and context windows still apply.
+- **Unsigned builds.** CI produces unsigned installers unless signing credentials are configured.
+
+## Hugging Face browser
+
+Open **Models** in the rail or the command palette (`Cmd/Ctrl-K` → `huggingface`). Search the public Hub with no token (`gguf_only` filter available). Select a repo to inspect:
+
+- downloads, likes, tags, gated status, GGUF and safetensors file lists;
+- whether a live keyless cloud route serves it;
+- whether it can run locally in-process.
+
+Actions: **Use on &lt;provider&gt;** selects the cloud route; **Run locally in-process** registers the repo and selects it; if no tokenizer was found, **Import with a tokenizer…** opens the import dialog with the repo prefilled. Gated repos are refused with an explanation.
+
+## Import guide
+
+Open the import dialog from the rail (**Import model…**), the command palette, or drag a `.gguf` / `.safetensors` file onto the window.
+
+Fields:
+
+- **Name** — any name not already used. The registry id and disk folder use a safe generated id.
+- **Source** — a local file path (absolute or `~/...`) or a public Hugging Face repo id `owner/name`.
+- **Tokenizer repo or local tokenizer.json** — optional. Needed when a local GGUF has no `tokenizer.json` next to it, or when a repo does not include or inherit one.
+
+What validation does:
+
+- Local `.gguf`: reads the GGUF header and metadata; checks that the architecture is supported (`llama` or `qwen2`); counts tensors. No weights are copied; the registry points at the file. Deleting the original file breaks the model.
+- Local `.safetensors`: reads the safetensors header, requires `config.json` in the same folder with `model_type: "llama"`, and checks tensor count. Single-file only.
+- Hugging Face repo: reads repo metadata and file tree; refuses gated repos; picks a GGUF file (prefers Q4_K_M when present) or collects the safetensors shards; checks `config.json` and the tokenizer. **Weights are not downloaded at import time.** They download on the first local message and are cached in the app-data folder.
+
+Removing an imported model from the rail deletes its registry entry and cached weights. A local file that you imported by path is not deleted.
+
+The bundled built-in model appears as read-only (`built-in`); it cannot be removed.
+
+## Localhost OpenAI-compatible endpoint
+
+Enable it in the instrument panel's **Localhost endpoint** section or in Settings. It listens only on `127.0.0.1`, default port `11435` (configurable), and requires no key.
+
+```sh
+curl http://127.0.0.1:11435/v1/models
+
+curl http://127.0.0.1:11435/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "nitrogen-auto",
+    "messages": [{"role": "user", "content": "Say hello in five words."}],
+    "stream": true
+  }'
+```
+
+Supported `model` values:
+
+- `nitrogen-auto` (or omitted) — the automatic cloud order;
+- a provider model id listed by `/v1/models` (for example `kilo-auto/free`, `Meta-Llama-3_3-70B-Instruct`);
+- `local` — the built-in local model;
+- `local:<registry id>` — an imported model.
+
+Streaming uses server-sent events (`stream: true`), including a final usage chunk when the provider reports usage and `[DONE]`. Errors follow the OpenAI error object shape with an HTTP status. Sampling accepts `temperature`, `top_p`, `max_tokens` or `max_completion_tokens`. If you omit `max_tokens`, Nitrogen sends no output cap and the model uses its own limit. Nitrogen adds no request quota, rate limit or history truncation for cloud chat; the full conversation is sent on every turn. Provider rate limits, queues and context windows still apply.
+
+## Data and privacy
+
+Everything is stored as plain JSON in your OS app-data folder (`dev.Nitrogen.NitrogenLLM`; the exact path is in Settings):
+
+```
+settings.json
+models.json
+chats/<chat-id>.json
+models/<model-id>/weights/...
+models/<model-id>/tokenizer/...
+```
+
+- No accounts, API keys, telemetry, analytics, metering, quotas or paywalls exist in this codebase. The only anonymous placeholder is AI Horde's public `0000000000` string.
+- Your prompts go directly from this app to the cloud provider that serves the reply (Kilo Gateway, OVHcloud or AI Horde). Their logging and retention rules are their own; Kilo's free routes may route to upstreams that log prompts, and AI Horde uses volunteer workers. The app shows each provider's note before and during use. Local models never send prompts over the network after weights and tokenizer files are downloaded.
+- Hugging Face requests use the public Hub API without a token.
+- The download page at https://nitrogen-llm.vercel.app is static. It has no backend and sets no cookies. Prompts never pass through Vercel: the desktop app sends them directly to the cloud provider that serves the reply, or keeps them on your machine for local runs.
+
+## Repository layout
+
+```
+crates/types   shared serde types used by core and the WASM UI
+crates/core    providers, HF client, registry, store, candle local engine, OpenAI-compatible server
+crates/app     Tauri 2 shell and commands
+crates/app/ui  Leptos 0.8 frontend, styles, fonts, bridge.js
+site           Vercel static download page: installers, sizes, SHA-256 checksums, no backend
+scripts        icon generator
+DESIGN.md      design tokens and rationale
+```
+
+## Development notes
+
+- `crates/app/build.rs` runs Trunk for the UI. It uses `target/ui-build` as Trunk's target directory so Trunk does not deadlock on the workspace target lock. Set `NITROGEN_SKIP_UI_BUILD=1` to reuse an existing `crates/app/ui/dist` (for example after running `trunk build --release` in `crates/app/ui`).
+- The HTTP client is `reqwest` with rustls. Network timeouts: 15 s connect, 75 s to response headers, 180 s idle between stream chunks.
+- Provider tests use local axum mock servers; runtime tests inject fake providers through `Nitrogen::with_providers`; the local smoke test is `#[ignore]` because it downloads the built-in weights.
+
+## License
+
+MIT for the code. Bundled fonts are SIL Open Font License 1.1 (see `crates/app/ui/public/fonts/`).

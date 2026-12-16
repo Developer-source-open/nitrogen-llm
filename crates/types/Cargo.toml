@@ -1,0 +1,12 @@
+[package]
+name = "nitrogen-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Serializable data types shared by the Nitrogen core, shell and WASM UI"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+uuid.workspace = true

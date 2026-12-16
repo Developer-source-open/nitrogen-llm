@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f2eee5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#151513" media="(prefers-color-scheme: dark)" />
+    <title>Nitrogen LLM — Downloads</title>
+    <meta
+      name="description"
+      content="Download Nitrogen LLM for macOS, Windows, or Linux. A free, keyless LLM chat app with an in-process local engine."
+    />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="sheet">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Nitrogen LLM downloads">
+          <img src="/favicon.svg" width="26" height="26" alt="" />
+          <span>Nitrogen LLM</span>
+        </a>
+        <p class="release">Desktop builds <span>v0.1.0</span></p>
+      </header>
+
+      <main>
+        <section class="hero" aria-labelledby="title">
+          <div class="tile" aria-hidden="true">
+            <span class="tile-num">7</span>
+            <span class="tile-sym">N</span>
+            <div class="tile-foot">
+              <span class="tile-name">Nitrogen</span>
+              <span class="tile-mass">14.007</span>
+            </div>
+          </div>
+          <div class="hero-copy">
+            <h1 id="title">Nitrogen LLM</h1>
+            <p class="lead">Chat without an account, a key, or a meter.</p>
+            <p class="body">
+              A desktop app for macOS, Windows, and Linux. Free public cloud routes and an
+              in-process local engine are built in. Pick your installer below. The app sets no
+              limit on requests, tokens, or chat history.
+            </p>
+          </div>
+        </section>
+
+        <section class="downloads" aria-label="Downloads">
+          <div class="os">
+            <header class="os-head">
+              <h2>macOS</h2>
+              <p>macOS 10.15 or newer</p>
+            </header>
+            <ul class="builds">
+              <li class="build">
+                <div class="build-copy">
+                  <p class="build-name">Apple Silicon <span class="arch">arm64</span></p>
+                  <p class="build-meta">
+                    <code>nitrogen-llm_0.1.0_macos_aarch64.dmg</code>
+                    <span class="size">{{SIZE_MAC_ARM}}</span>
+                  </p>
+                </div>
+                <a class="get" href="/downloads/nitrogen-llm_0.1.0_macos_aarch64.dmg" download>Download .dmg</a>
+              </li>
+              <li class="build">
+                <div class="build-copy">
+                  <p class="build-name">Intel <span class="arch">x86_64</span></p>
+                  <p class="build-meta">
+                    <code>nitrogen-llm_0.1.0_macos_x64.dmg</code>
+                    <span class="size">{{SIZE_MAC_X64}}</span>
+                  </p>
+                </div>
+                <a class="get" href="/downloads/nitrogen-llm_0.1.0_macos_x64.dmg" download>Download .dmg</a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="os">
+            <header class="os-head">
+              <h2>Windows</h2>
+              <p>Windows 10 or 11, 64-bit</p>
+            </header>
+            <ul class="builds">
+              <li class="build">
+                <div class="build-copy">
+                  <p class="build-name">Windows <span class="arch">x86_64</span></p>
+                  <p class="build-meta">
+                    <code>nitrogen-llm_0.1.0_windows_x64.msi</code>
+                    <span class="size">{{SIZE_WIN_X64}}</span>
+                  </p>
+                </div>
+                <a class="get" href="/downloads/nitrogen-llm_0.1.0_windows_x64.msi" download>Download .msi</a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="os">
+            <header class="os-head">
+              <h2>Linux</h2>
+              <p>Debian or Ubuntu, amd64 / arm64</p>
+            </header>
+            <ul class="builds">
+              <li class="build">
+                <div class="build-copy">
+                  <p class="build-name">Linux <span class="arch">x86_64</span></p>
+                  <p class="build-meta">
+                    <code>nitrogen-llm_0.1.0_linux_amd64.deb</code>
+                    <span class="size">{{SIZE_DEB_X64}}</span>
+                  </p>
+                </div>
+                <a class="get" href="/downloads/nitrogen-llm_0.1.0_linux_amd64.deb" download>Download .deb</a>
+              </li>
+              <li class="build">
+                <div class="build-copy">
+                  <p class="build-name">Linux <span class="arch">arm64</span></p>
+                  <p class="build-meta">
+                    <code>nitrogen-llm_0.1.0_linux_arm64.deb</code>
+                    <span class="size">{{SIZE_DEB_ARM}}</span>
+                  </p>
+                </div>
+                <a class="get" href="/downloads/nitrogen-llm_0.1.0_linux_arm64.deb" download>Download .deb</a>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="notes" aria-label="Install notes">
+          <article class="note">
+            <h2>First launch</h2>
+            <p>The builds are unsigned, so the OS will show a warning the first time you open the app.</p>
+            <ul>
+              <li><strong>macOS:</strong> right-click the app, then choose Open. Later launches open normally.</li>
+              <li><strong>Windows:</strong> on the SmartScreen prompt, choose More info, then Run anyway.</li>
+              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.1.0_linux_amd64.deb</code>. The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship.</li>
+            </ul>
+          </article>
+          <article class="note">
+            <h2>What is inside</h2>
+            <ul>
+              <li>Free keyless cloud routes: Kilo Gateway, OVHcloud AI Endpoints, and AI Horde, with automatic failover before the first token.</li>
+              <li>An in-process local engine with candle. GGUF and safetensors models, plus a built-in SmolLM2 135M model that downloads about 105 MB on its first run.</li>
+              <li>Hugging Face search, model import, and an optional OpenAI-compatible endpoint on <code>127.0.0.1:11435</code>.</li>
+              <li>Chats and settings stored as plain JSON files in your app-data folder. No account, no telemetry, no database.</li>
+            </ul>
+          </article>
+          <article class="note">
+            <h2>Limits</h2>
+            <p>Nitrogen sets no limit on requests, output tokens, or chat history. Every cloud turn sends the full conversation, and the app omits the output token cap unless you set one.</p>
+            <p>The free cloud providers are shared services with their own rate limits, queues, and context windows. Local model speed depends on your CPU, GPU, and RAM.</p>
+          </article>
+        </section>
+
+        <section class="verify" aria-label="Verify downloads">
+          <details>
+            <summary>SHA-256 checksums</summary>
+            <p class="verify-intro">
+              Compare the checksum of your downloaded file against the value here. On macOS use
+              <code>shasum -a 256 &lt;file&gt;</code>; on Windows use
+              <code>certutil -hashfile &lt;file&gt; SHA256</code>; on Linux use
+              <code>sha256sum &lt;file&gt;</code>.
+            </p>
+            <ul class="sums">
+              <li class="sum">
+                <span class="sum-file">nitrogen-llm_0.1.0_macos_aarch64.dmg</span>
+                <span class="sum-hash">{{SHA_MAC_ARM}}</span>
+              </li>
+              <li class="sum">
+                <span class="sum-file">nitrogen-llm_0.1.0_macos_x64.dmg</span>
+                <span class="sum-hash">{{SHA_MAC_X64}}</span>
+              </li>
+              <li class="sum">
+                <span class="sum-file">nitrogen-llm_0.1.0_windows_x64.msi</span>
+                <span class="sum-hash">{{SHA_WIN_X64}}</span>
+              </li>
+              <li class="sum">
+                <span class="sum-file">nitrogen-llm_0.1.0_linux_amd64.deb</span>
+                <span class="sum-hash">{{SHA_DEB_X64}}</span>
+              </li>
+              <li class="sum">
+                <span class="sum-file">nitrogen-llm_0.1.0_linux_arm64.deb</span>
+                <span class="sum-hash">{{SHA_DEB_ARM}}</span>
+              </li>
+            </ul>
+          </details>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <p>Nitrogen LLM v0.1.0 · MIT licence · Built with Rust, Tauri, and Leptos.</p>
+        <p>No account. No key. No telemetry.</p>
+      </footer>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,39 @@
+[package]
+name = "nitrogen-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Keyless cloud providers, Hugging Face client, model registry and in-process inference for Nitrogen LLM"
+
+[features]
+default = []
+# Optional accelerated inference. CPU is the default on every platform.
+metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
+[dependencies]
+nitrogen-types = { path = "../types" }
+async-trait.workspace = true
+axum = "0.8"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = { version = "0.11.1", default-features = false }
+chrono.workspace = true
+directories = "6"
+futures = "0.3"
+minijinja = { version = "2", default-features = false, features = ["builtins", "serde"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokenizers = { version = "0.21.1", default-features = false, features = ["fancy-regex"] }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

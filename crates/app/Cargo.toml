@@ -1,0 +1,30 @@
+[package]
+name = "nitrogen-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Nitrogen LLM desktop shell"
+
+[lib]
+name = "nitrogen_app"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "nitrogen"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nitrogen-core = { path = "../core" }
+nitrogen-types = { path = "../types" }
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid.workspace = true

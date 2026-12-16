@@ -1,0 +1,11 @@
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+filehash = true
+release = true
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8089
+open = false

@@ -1,0 +1,8 @@
+/target
+/crates/app/ui/dist
+/crates/app/ui/.trunk-lock
+/crates/app/gen
+/site/downloads
+.vercel
+.DS_Store
+*.log
