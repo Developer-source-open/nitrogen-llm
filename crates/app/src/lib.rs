@@ -6,8 +6,8 @@ use std::time::Instant;
 use nitrogen_core::openai_server::{self, ServerHandle};
 use nitrogen_core::registry::ModelEntry;
 use nitrogen_core::types::{
-    now_iso, title_from_prompt, Catalog, Chat, ChatError, ChatMessage, ChatRequest, FailureKind, HfModelSummary,
-    HfResolution, MessageMeta, Role, Sampling, Settings, StreamEvent, Target,
+    now_iso, title_from_prompt, Catalog, Chat, ChatError, ChatMessage, ChatRequest, CloudMatch, FailureKind,
+    HfModelSummary, HfResolution, MessageMeta, Role, Sampling, Settings, StreamEvent, Target,
 };
 use nitrogen_core::Nitrogen;
 use serde::Serialize;
@@ -91,6 +91,7 @@ pub struct SettingsResult {
 pub struct ImportResult {
     pub model: ModelEntry,
     pub local_models: Vec<ModelEntry>,
+    pub cloud_match: Option<CloudMatch>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,7 +261,7 @@ async fn hf_inspect(state: State<'_, AppState>, repo_id: String) -> Result<HfRes
 async fn hf_run_local(state: State<'_, AppState>, repo_id: String) -> Result<ImportResult, String> {
     let model = state.nitrogen.register_hf_local(&repo_id).await.map_err(|e| e.to_string())?;
     let local_models = state.nitrogen.local_models().await;
-    Ok(ImportResult { model, local_models })
+    Ok(ImportResult { model, local_models, cloud_match: None })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -269,6 +270,7 @@ async fn import_model(
     name: String,
     source: String,
     tokenizer: Option<String>,
+    resolve_cloud: Option<bool>,
 ) -> Result<ImportResult, String> {
     let tokenizer = tokenizer.and_then(|t| {
         let trimmed = t.trim().to_string();
@@ -284,7 +286,12 @@ async fn import_model(
         .await
         .map_err(|e| e.to_string())?;
     let local_models = state.nitrogen.local_models().await;
-    Ok(ImportResult { model, local_models })
+    let cloud_match = if resolve_cloud.unwrap_or(true) {
+        state.nitrogen.cloud_match_for_model(&model.id).await
+    } else {
+        None
+    };
+    Ok(ImportResult { model, local_models, cloud_match })
 }
 
 #[tauri::command(rename_all = "snake_case")]

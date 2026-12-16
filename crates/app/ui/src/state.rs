@@ -905,13 +905,22 @@ pub fn suggest_model_name(source: &str) -> String {
     last.to_string()
 }
 
-pub fn apply_import_result(ctx: AppCtx, result: ImportResult, message: String) {
+pub fn apply_import_result(ctx: AppCtx, result: ImportResult, local_message: String, force_local: bool) {
     let id = result.model.id.clone();
+    let name = result.model.name.clone();
     ctx.local_models.set(result.local_models);
-    ctx.settings.update(|s| s.target = Target::Local { model: id });
+    let local_mode = matches!(ctx.settings.get_untracked().target, Target::Local { .. });
+    if force_local || local_mode {
+        ctx.settings.update(|s| s.target = Target::Local { model: id });
+        show_notice(ctx, local_message);
+    } else if let Some(m) = result.cloud_match {
+        ctx.settings.update(|s| s.target = Target::Cloud { provider: m.provider.clone(), model: m.model.clone() });
+        show_notice(ctx, format!("Added “{name}”. Cloud mode uses {} on {}; your file stays on this machine.", m.model, m.provider_name));
+    } else {
+        show_notice(ctx, format!("Added “{name}”. No free cloud route hosts a matching model; switch to Local to run it, or pick a hosted model."));
+    }
     ctx.modal.set(Modal::None);
     persist_settings(ctx);
-    show_notice(ctx, message);
     focus_composer_later(ctx);
 }
 

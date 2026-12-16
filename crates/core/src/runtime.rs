@@ -165,6 +165,20 @@ impl Nitrogen {
         Ok(entry)
     }
 
+    /// Find a live keyless provider model that serves the same hosted model as a registered entry.
+    pub async fn cloud_match_for_model(&self, id: &str) -> Option<CloudMatch> {
+        let entry = {
+            let registry = self.registry.lock().await;
+            if id == BUILTIN_ID {
+                Some(builtin_entry())
+            } else {
+                registry.get(id).or_else(|| registry.find_by_name(id)).cloned()
+            }
+        }?;
+        let catalog = self.catalog().await;
+        cloud_match_for_entry(&entry, &catalog.models)
+    }
+
     /// Register a Hugging Face repo for local running (used by the HF browser fallback).
     pub async fn register_hf_local(&self, repo_id: &str) -> Result<ModelEntry, CoreError> {
         let repo = repo_id.trim();
@@ -254,6 +268,23 @@ impl Nitrogen {
         if matches.len() == 1 {
             let found = matches[0];
             return Ok(Target::Cloud { provider: found.provider.clone(), model: found.id.clone() });
+        }
+        let entry = {
+            let registry = self.registry.lock().await;
+            if model == BUILTIN_ID {
+                Some(builtin_entry())
+            } else {
+                registry.get(model).or_else(|| registry.find_by_name(model)).cloned()
+            }
+        };
+        if let Some(entry) = entry {
+            if let Some(found) = cloud_match_for_entry(&entry, &catalog.models) {
+                return Ok(Target::Cloud { provider: found.provider, model: found.model });
+            }
+            return Err(CoreError::ModelUnavailable(format!(
+                "model “{model}” is registered as a local model ({}). No live keyless cloud provider hosts a matching model; use local:{} to run it on this machine, or nitrogen-auto for the cloud pool.",
+                entry.name, entry.id
+            )));
         }
         Err(CoreError::ModelUnavailable(format!(
             "model “{model}” is not in the live keyless catalogs. Use nitrogen-auto, local, local:<id>, or an exact catalog model id."
@@ -455,6 +486,8 @@ impl Nitrogen {
         let repo = repo_id.trim();
         validate_repo(repo)?;
         let info = self.hf.repo_info(repo).await?;
+        let catalog = self.catalog().await;
+        let cloud_match = find_cloud_match(repo, &catalog.models);
         if info.gated {
             return Ok(HfResolution {
                 repo_id: repo.to_string(),
@@ -466,7 +499,7 @@ impl Nitrogen {
                 safetensors_files: Vec::new(),
                 has_tokenizer: false,
                 base_model: None,
-                cloud_match: None,
+                cloud_match,
                 can_run_local: false,
                 local_format: None,
                 local_file: None,
@@ -496,8 +529,6 @@ impl Nitrogen {
                 }
             }
         }
-        let catalog = self.catalog().await;
-        let cloud_match = find_cloud_match(repo, &catalog.models);
         let mut resolution = HfResolution {
             repo_id: repo.to_string(),
             gated: false,
@@ -580,27 +611,115 @@ fn fmt_size(bytes: Option<u64>) -> String {
     }
 }
 
+const MATCH_SUFFIXES: &[&str] = &[
+    ".gguf",
+    "-gguf",
+    "_gguf",
+    "-q4_k_m",
+    "_q4_k_m",
+    "-q4_k_s",
+    "_q4_k_s",
+    "-q5_k_m",
+    "_q5_k_m",
+    "-q5_k_s",
+    "_q5_k_s",
+    "-q6_k",
+    "_q6_k",
+    "-q8_0",
+    "_q8_0",
+    "-q4_0",
+    "_q4_0",
+    "-q3_k_m",
+    "_q3_k_m",
+    "-q3_k_s",
+    "_q3_k_s",
+    "-q2_k",
+    "_q2_k",
+    "-iq4_xs",
+    "_iq4_xs",
+    "-iq4_nl",
+    "_iq4_nl",
+    "-f16",
+    "_f16",
+    "-bf16",
+    "_bf16",
+    "-fp16",
+    "_fp16",
+    "-4bit",
+    "_4bit",
+    "-8bit",
+    "_8bit",
+    "-awq",
+    "_awq",
+    "-gptq",
+    "_gptq",
+    "-w4a16",
+    "_w4a16",
+    "-w8a8",
+    "_w8a8",
+    "-mlx",
+    "_mlx",
+];
+
+/// Match key ignores owner, case, punctuation, GGUF labels and common quantization suffixes.
 pub fn normalize_model_name(value: &str) -> String {
     let lower = value.trim().to_ascii_lowercase();
     let lower = lower.split(':').next().unwrap_or(&lower);
-    let last = lower.rsplit('/').next().unwrap_or(lower);
-    let stripped = last.strip_prefix("meta-").unwrap_or(last);
+    let mut last = lower.rsplit(['/', '\\']).next().unwrap_or(lower).to_string();
+    loop {
+        let before = last.clone();
+        for suffix in MATCH_SUFFIXES {
+            if let Some(trimmed) = last.strip_suffix(suffix) {
+                last = trimmed.to_string();
+                break;
+            }
+        }
+        if last == before {
+            break;
+        }
+    }
+    let stripped = last.strip_prefix("meta-").unwrap_or(&last);
     stripped.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
-fn find_cloud_match(repo: &str, models: &[ModelInfo]) -> Option<CloudMatch> {
-    let repo_norm = normalize_model_name(repo);
-    if repo_norm.len() < 6 || matches!(repo_norm.as_str(), "instruct" | "assistant" | "free") {
-        return None;
+fn usable_match_key(key: &str) -> bool {
+    key.len() >= 6 && !matches!(key, "instruct" | "assistant" | "free" | "gguf" | "model" | "localmodel" | "builtin")
+}
+
+fn cloud_match_from_keys(keys: impl IntoIterator<Item = String>, models: &[ModelInfo]) -> Option<CloudMatch> {
+    for key in keys {
+        if !usable_match_key(&key) {
+            continue;
+        }
+        if let Some(m) = models.iter().find(|m| normalize_model_name(&m.id) == key) {
+            return Some(CloudMatch {
+                provider: m.provider.clone(),
+                provider_name: m.provider_name.clone(),
+                model: m.id.clone(),
+            });
+        }
     }
-    models
-        .iter()
-        .find(|m| normalize_model_name(&m.id) == repo_norm)
-        .map(|m| CloudMatch {
-            provider: m.provider.clone(),
-            provider_name: m.provider_name.clone(),
-            model: m.id.clone(),
-        })
+    None
+}
+
+fn find_cloud_match(repo: &str, models: &[ModelInfo]) -> Option<CloudMatch> {
+    cloud_match_from_keys([normalize_model_name(repo)], models)
+}
+
+/// Match an imported model by its repo, weight filename or display name; local files are never uploaded.
+pub fn cloud_match_for_entry(entry: &ModelEntry, models: &[ModelInfo]) -> Option<CloudMatch> {
+    let mut keys = Vec::new();
+    match &entry.source {
+        crate::registry::ModelSource::HuggingFace { repo } => {
+            keys.push(normalize_model_name(repo));
+            for file in &entry.weights_files {
+                keys.push(normalize_model_name(file));
+            }
+        }
+        crate::registry::ModelSource::Local { path } => keys.push(normalize_model_name(path)),
+    }
+    keys.push(normalize_model_name(&entry.name));
+    cloud_match_from_keys(keys, models)
 }
 
 /// Keep-alive helper used by tests to ensure futures time out promptly.
@@ -643,6 +762,63 @@ mod tests {
         let found = find_cloud_match("meta-llama/Llama-3.3-70B-Instruct", &models).unwrap();
         assert_eq!(found.provider, "ovh");
         assert!(find_cloud_match("some-org/Totally-Different-Model", &models).is_none());
+    }
+
+    #[test]
+    fn cloud_matching_strips_gguf_and_quant_suffixes() {
+        let models = vec![ModelInfo {
+            id: "koboldcpp/Qwen2.5-1.5B-Instruct".into(),
+            provider: "aihorde".into(),
+            provider_name: "AI Horde".into(),
+            context_length: None,
+            max_output_tokens: None,
+            online_workers: None,
+            queued: None,
+            free: true,
+            note: None,
+        }];
+        assert!(find_cloud_match("bartowski/Qwen2.5-1.5B-Instruct-GGUF", &models).is_some());
+        assert!(find_cloud_match("Qwen/Qwen2.5-1.5B-Instruct", &models).is_some());
+        assert!(find_cloud_match("someone/Qwen2.5-1.5B-Instruct-abliterated-GGUF", &models).is_none());
+    }
+
+    #[test]
+    fn cloud_matching_works_for_imported_entries() {
+        let models = vec![ModelInfo {
+            id: "koboldcpp/Llama-3.2-3B-Instruct".into(),
+            provider: "aihorde".into(),
+            provider_name: "AI Horde".into(),
+            context_length: None,
+            max_output_tokens: None,
+            online_workers: None,
+            queued: None,
+            free: true,
+            note: None,
+        }];
+        let hf_entry = ModelEntry {
+            id: "m-1".into(),
+            name: "My model".into(),
+            format: crate::registry::ModelFormat::Gguf,
+            source: crate::registry::ModelSource::HuggingFace { repo: "bartowski/Llama-3.2-3B-Instruct-GGUF".into() },
+            tokenizer: crate::registry::TokenizerRef::HuggingFace { repo: "meta-llama/Llama-3.2-3B-Instruct".into() },
+            config: None,
+            weights_files: vec!["Llama-3.2-3B-Instruct-Q4_K_M.gguf".into()],
+            size_bytes: None,
+            architecture: None,
+            added_at: "2026-01-01T00:00:00Z".into(),
+            runnable: true,
+            note: None,
+            builtin: false,
+        };
+        assert_eq!(cloud_match_for_entry(&hf_entry, &models).unwrap().model, "koboldcpp/Llama-3.2-3B-Instruct");
+        let local_entry = ModelEntry {
+            source: crate::registry::ModelSource::Local { path: "/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf".into() },
+            weights_files: Vec::new(),
+            ..hf_entry.clone()
+        };
+        assert!(cloud_match_for_entry(&local_entry, &models).is_some());
+        let unrelated = ModelEntry { name: "my private fine-tune".into(), source: crate::registry::ModelSource::Local { path: "/models/custom.gguf".into() }, ..hf_entry };
+        assert!(cloud_match_for_entry(&unrelated, &models).is_none());
     }
 
     #[test]

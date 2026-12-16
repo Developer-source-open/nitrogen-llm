@@ -772,7 +772,7 @@ fn HfModal() -> impl IntoView {
                                 view! { <div class="tag-row">{tags}</div> }
                             })}
                             {res.gated.then(|| view! {
-                                <p class="modal-note"><Icon name="warning" size=13/>" This repository is gated on Hugging Face. Anonymous cloud or local downloads are unavailable, and Nitrogen never asks for a token."</p>
+                                <p class="modal-note"><Icon name="warning" size=13/>" This repository is gated on Hugging Face. Local downloads are disabled and Nitrogen never asks for a token."</p>
                             })}
                             <div class="detail-section">
                                 <h2 class="detail-label">"Cloud availability"</h2>
@@ -782,7 +782,7 @@ fn HfModal() -> impl IntoView {
                                         let provider = m.provider_name.clone();
                                         let model = m.model.clone();
                                         view! {
-                                            <p class="detail-note">{format!("Available on {provider} as {model}. Use the free keyless cloud route for this model.")}</p>
+                                            <p class="detail-note">{format!("A live free cloud route hosts this model on {provider} as {model}. Cloud mode uses that hosted copy; nothing is uploaded.")}</p>
                                             <div class="detail-actions">
                                                 <button class="btn btn-primary" disabled=move || ctx.streaming.get() on:click=move |_| set_target(ctx, target.clone())>
                                                     <Icon name="cloud" size=14/><span>{format!("Use on {provider}")}</span>
@@ -792,9 +792,9 @@ fn HfModal() -> impl IntoView {
                                     }
                                     None => {
                                         let note = if ctx.platform.get_untracked() == "web" {
-                                            "Not available on a live keyless cloud provider right now. This hosted web build uses cloud routes only; local running is in the desktop app."
+                                            "No live keyless cloud provider currently lists a matching hosted model. This hosted web build uses cloud routes only; local running is in the desktop app."
                                         } else {
-                                            "Not available on a live keyless cloud provider right now. Cloud providers cannot see local files; you can still run this model in-process on this machine if the format is supported."
+                                            "No live keyless cloud provider currently lists a matching hosted model. Cloud providers only serve their own catalog and never receive local files; you can still run this model in-process on this machine if the format is supported."
                                         };
                                         view! { <p class="detail-note">{note}</p> }.into_any()
                                     },
@@ -823,7 +823,7 @@ fn HfModal() -> impl IntoView {
                                                         Ok(result) => {
                                                             register_busy.set(false);
                                                             let name = result.model.name.clone();
-                                                            apply_import_result(ctx, result, format!("Registered “{name}” for local running. Weights download on the first local message."));
+                                                            apply_import_result(ctx, result, format!("Registered “{name}” for local running. Weights download on the first local message."), true);
                                                         }
                                                         Err(err) => {
                                                             register_busy.set(false);
@@ -887,18 +887,19 @@ fn ImportModal() -> impl IntoView {
         }
         ctx.import_busy.set(true);
         ctx.import_error.set(None);
+        let resolve_cloud = !matches!(ctx.settings.get_untracked().target, Target::Local { .. });
         spawn_local(async move {
             let tokenizer_value = if tokenizer.is_empty() { serde_json::Value::Null } else { json!(tokenizer) };
             match call::<ImportResult>(
                 "import_model",
-                json!({ "name": name, "source": source, "tokenizer": tokenizer_value }),
+                json!({ "name": name, "source": source, "tokenizer": tokenizer_value, "resolve_cloud": resolve_cloud }),
             )
             .await
             {
                 Ok(result) => {
                     ctx.import_busy.set(false);
                     let model_name = result.model.name.clone();
-                    apply_import_result(ctx, result, format!("Added “{model_name}”. It will run locally on your next message."));
+                    apply_import_result(ctx, result, format!("Added “{model_name}”. It will run locally on your next message."), false);
                 }
                 Err(err) => {
                     ctx.import_busy.set(false);
@@ -917,7 +918,7 @@ fn ImportModal() -> impl IntoView {
                 </button>
             </div>
             <div class="modal-body">
-                <p class="modal-lede">"Register a GGUF or safetensors model under a name and run it in-process with candle. Cloud providers cannot see local files."</p>
+                <p class="modal-lede">"Register a GGUF or safetensors model from this machine or a public Hugging Face repo. Local mode runs it in-process with candle. Cloud mode routes to a matching hosted copy when a live provider has one; local files are never uploaded."</p>
                 {move || (ctx.import_dropped_count.get() > 1).then(|| view! {
                     <p class="modal-note">{format!("{} files were dropped. Only the first supported file is used.", ctx.import_dropped_count.get())}</p>
                 })}
@@ -971,7 +972,7 @@ fn ImportModal() -> impl IntoView {
                     <div class="pick-loading" role="status"><span class="pulse-dot"></span><span>"Validating file headers, architecture and tokenizer…"</span></div>
                 })}
                 <div class="info-note">
-                    "GGUF: single-file checkpoints with llama or qwen2 architecture (no split shards, no mmproj). Safetensors: Llama-architecture checkpoints with a config.json and tokenizer.json. Imported models never leave this machine."
+                    "GGUF: single-file checkpoints with llama or qwen2 architecture (no split shards, no mmproj). Safetensors: Llama-architecture checkpoints with a config.json and tokenizer.json. Your local files never leave this machine; cloud mode only uses a provider's own hosted copy of a matching model."
                 </div>
                 <div class="modal-actions">
                     <button class="btn btn-quiet" disabled=move || ctx.import_busy.get() on:click=move |_| close_modal(ctx)>"Cancel"</button>

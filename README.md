@@ -132,7 +132,7 @@ To add or replace a provider, implement `Provider` and add it to `builtin_provid
 
 - **Cloud models** are fetched on demand from each provider's `/models` endpoint. Nothing is downloaded to your machine.
 - **The built-in local model** is `bartowski/SmolLM2-135M-Instruct-GGUF` / `SmolLM2-135M-Instruct-Q4_K_M.gguf` with the tokenizer from `HuggingFaceTB/SmolLM2-135M-Instruct`. Its weights download on the first local run and stay cached.
-- **Imported and HF-browser models** run through the same in-process candle engine. Cloud providers cannot see local files; for those models the app says so and runs them locally.
+- **Imported and HF-browser models** work in both modes. In local mode they run through the same in-process candle engine. In cloud mode, Nitrogen checks the live keyless catalogs for a hosted model with the same name (ignoring the owner and GGUF or quantization suffixes such as `-GGUF` and `-Q4_K_M`) and routes to that hosted copy; local files are never uploaded. If no live provider lists a matching model, the app says so and the model only runs locally.
 
 ### Local engine support
 
@@ -148,7 +148,7 @@ To add or replace a provider, implement `Provider` and add it to `builtin_provid
 - **Local inference is limited by your machine.** CPU is the default. `Cargo.toml` exposes `metal`, `cuda` and `accelerate` features for candle 0.11.1; build with e.g. `cargo build --release -p nitrogen-app --features nitrogen-core/metal`. There is no Vulkan feature in candle 0.11.1, so no Vulkan option is offered. `metal` and `cuda` need supported hardware and toolchains; the code falls back to CPU if the device does not open. CUDA builds need a CUDA toolkit; this repository's CI builds the CPU configuration only.
 - **No tokenizer = no local run.** GGUF files do not contain a tokenizer. Nitrogen looks for `tokenizer.json` beside a local file, asks for a tokenizer repo if needed, or uses the repo's tokenizer/base model on Hugging Face. Gated repositories cannot be used because Nitrogen never asks for a token.
 - **Hugging Face validation is shallow for remote repos.** For a repo, the app checks metadata, files and tokenizer availability, and checks GGUF architecture only when the weights first load. A remote repo can still fail on first run (unsupported architecture, broken file, etc.).
-- **Cloud match is exact-ish.** The HF browser lists a cloud match only when a live provider catalog contains a model id that clearly corresponds to the repo (see `hf_match` in `crates/core/src/hf.rs`). Many models on the Hub are not on any free keyless route; the app says so.
+- **Cloud match is name-based.** The HF browser and imports look for a live provider catalog entry with the same model name after ignoring the owner and common GGUF or quantization suffixes (see `find_cloud_match` and `cloud_match_for_entry` in `crates/core/src/runtime.rs`). This does not compare weights, so a provider's copy may differ in quantization or fine-tuning under the same name. Many models on the Hub are not on any free keyless route; the app says so instead of uploading your file.
 - **The localhost endpoint binds to loopback only.** It checks the `Host` header and rejects non-loopback hosts. It has no authentication, by design; anything that can reach `127.0.0.1` on your machine can use it while enabled.
 - **No streaming for non-streaming endpoint requests.** `/v1/chat/completions` with `stream: false` waits for the full reply.
 - **No app-side limits.** Nitrogen adds no request quota, usage limit, rate limit, metering, or history truncation to cloud chat, and sends the full conversation on every turn. It never switches away from a cloud model mid-answer. The limits listed above belong to the third-party providers and your own hardware; the providers' rate limits, queues and context windows still apply.
@@ -163,7 +163,7 @@ Open **Models** in the rail or the command palette (`Cmd/Ctrl-K` → `huggingfac
 - whether a live keyless cloud route serves it;
 - whether it can run locally in-process.
 
-Actions: **Use on &lt;provider&gt;** selects the cloud route; **Run locally in-process** registers the repo and selects it; if no tokenizer was found, **Import with a tokenizer…** opens the import dialog with the repo prefilled. Gated repos are refused with an explanation.
+Actions: **Use on &lt;provider&gt;** selects the cloud route; **Run locally in-process** registers the repo and selects it; if no tokenizer was found, **Import with a tokenizer…** opens the import dialog with the repo prefilled. Gated repos cannot be downloaded or run locally, but still show a cloud match when a live provider hosts the model.
 
 ## Import guide
 
@@ -180,6 +180,8 @@ What validation does:
 - Local `.gguf`: reads the GGUF header and metadata; checks that the architecture is supported (`llama` or `qwen2`); counts tensors. No weights are copied; the registry points at the file. Deleting the original file breaks the model.
 - Local `.safetensors`: reads the safetensors header, requires `config.json` in the same folder with `model_type: "llama"`, and checks tensor count. Single-file only.
 - Hugging Face repo: reads repo metadata and file tree; refuses gated repos; picks a GGUF file (prefers Q4_K_M when present) or collects the safetensors shards; checks `config.json` and the tokenizer. **Weights are not downloaded at import time.** They download on the first local message and are cached in the app-data folder.
+
+After registration: in local mode the new model is selected immediately. In cloud or Auto mode, Nitrogen checks the live catalogs for a matching hosted model and selects that cloud route if one exists. If none exists, the current cloud mode stays selected and the app tells you the model is local-only; choose it under Local to run it on this machine.
 
 Removing an imported model from the rail deletes its registry entry and cached weights. A local file that you imported by path is not deleted.
 
@@ -205,6 +207,7 @@ Supported `model` values:
 
 - `nitrogen-auto` (or omitted) — the automatic cloud order;
 - a provider model id listed by `/v1/models` (for example `kilo-auto/free`, `Meta-Llama-3_3-70B-Instruct`);
+- the id or name of an imported model — routed to a matching hosted cloud model when one exists, otherwise the endpoint returns an error that names `local:<registry id>`;
 - `local` — the built-in local model;
 - `local:<registry id>` — an imported model.
 
