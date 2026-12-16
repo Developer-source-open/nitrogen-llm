@@ -1,0 +1,6 @@
+# gemm-common (pulled in by candle-core) uses AArch64 FP16 inline assembly that
+# needs the fp16 target feature. Rust does not enable it by default for
+# aarch64-unknown-linux-gnu, so the build fails with "instruction requires:
+# fullfp16" without this flag. The flag applies to this target only.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+fp16"]
