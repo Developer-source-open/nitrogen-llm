@@ -12,7 +12,7 @@ use nitrogen_core::openai_server::{self, ServerHandle};
 use nitrogen_core::registry::ModelEntry;
 use nitrogen_core::types::{
     now_iso, title_from_prompt, Catalog, Chat, ChatError, ChatMessage, ChatRequest, CloudMatch, FailureKind,
-    HfModelSummary, HfResolution, MessageMeta, Role, Sampling, Settings, Skill, StreamEvent, Target,
+    HfResolution, HfSearchPage, MessageMeta, Role, Sampling, Settings, Skill, StreamEvent, Target,
 };
 use nitrogen_core::Nitrogen;
 use serde::Serialize;
@@ -249,10 +249,11 @@ async fn hf_search(
     query: String,
     gguf_only: bool,
     limit: Option<usize>,
-) -> Result<Vec<HfModelSummary>, String> {
+    cursor: Option<String>,
+) -> Result<HfSearchPage, String> {
     state
         .nitrogen
-        .hf_search(&query, gguf_only, limit.unwrap_or(24))
+        .hf_search(&query, gguf_only, limit.unwrap_or(100), cursor.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -374,7 +375,10 @@ async fn stream_start(
     }
     clean.updated_at = now_iso();
     let saved_initial = state.nitrogen.store().save_chat(&clean).map_err(|e| e.to_string())?;
-    let request = ChatRequest { messages: saved_initial.messages.clone(), sampling: sampling.clamped(), tools: Vec::new() };
+    let mut sampling = sampling.clamped();
+    // The desktop app never sends an output token cap; cloud models use their own limit.
+    sampling.max_tokens = 0;
+    let request = ChatRequest { messages: saved_initial.messages.clone(), sampling, tools: Vec::new() };
     let agent_options = if agent_on {
         let skills = state.nitrogen.store().enabled_skills(&live_settings.enabled_skills);
         let composio = if live_settings.composio_enabled && !live_settings.composio_toolkits.is_empty() {

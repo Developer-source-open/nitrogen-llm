@@ -94,6 +94,8 @@ jobs:
 
             0.4.1 fixes the macOS installers: the app bundle is now ad-hoc signed as a whole, so opening it no longer shows "Nitrogen LLM is damaged and can't be opened" or asks you to eject the disk image. The macOS builds are still not notarized, so the first launch needs Open Anyway in System Settings → Privacy & Security.
 
+            New in 0.5.0: Nitrogen has no token-cap setting and never sends max_tokens for app chat; saved caps are cleared on load. The local engine now uses each model's own context window instead of a fixed 4,096/8,192-token cap, and the unlimited local path no longer reserves almost the whole window for output. The Hugging Face browser now searches the entire live public catalog instead of only text-generation models, pages through results with Load more, and has a Refresh button in the search bar.
+
             The macOS builds are ad-hoc signed and not notarized; the Windows and Linux builds are unsigned. Nitrogen adds no request limit, usage limit, or history cap of its own. The free cloud providers and local hardware have their own limits. The local engine runs in-process with candle (CPU build).
           releaseDraft: true
           prerelease: false

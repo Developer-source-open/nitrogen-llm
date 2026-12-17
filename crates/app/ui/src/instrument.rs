@@ -168,7 +168,7 @@ pub fn Instrument() -> impl IntoView {
                     <button
                         class="link-quiet"
                         disabled=move || ctx.streaming.get()
-                        title="Reset to 0.70 / 0.90 / model default"
+                        title="Reset to 0.70 / 0.90"
                         on:click=move |_| {
                             ctx.settings.update(|s| s.sampling = Sampling::default());
                             persist_settings(ctx);
@@ -223,35 +223,7 @@ pub fn Instrument() -> impl IntoView {
                                 }
                             />
                         </div>
-                        <div class="field field-inline">
-                            <label class="field-label" for="sampling-max">"Max tokens"</label>
-                            <input
-                                id="sampling-max"
-                                class="num-input"
-                                type="number"
-                                min="0"
-                                step="1"
-                                prop:value=sampling.max_tokens.to_string()
-                                disabled=disabled
-                                on:change=move |ev| {
-                                    let raw = event_target_value(&ev);
-                                    match raw.trim().parse::<u32>() {
-                                        Ok(value) => {
-                                            ctx.settings.update(|s| s.sampling.max_tokens = value);
-                                            persist_settings(ctx);
-                                        }
-                                        _ => {
-                                            show_notice(ctx, "Max tokens must be 0 (model default) or a positive whole number.");
-                                            let current = ctx.settings.get_untracked().sampling.max_tokens;
-                                            if let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
-                                                let _ = input.set_value(&current.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                            />
-                        </div>
-                        <p class="inst-note">"0 means no cap from Nitrogen: cloud models use their own output limit. Applied to the next message; changes save locally as you go."</p>
+                        <p class="inst-note">"Nitrogen sets no output token limit and offers no token setting. Cloud models use their own limit; the local engine uses the model's context window. Applied to the next message; changes save locally as you go."</p>
                     }
                 }}
             </section>

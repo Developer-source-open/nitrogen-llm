@@ -19,9 +19,6 @@ use crate::hf::{safe_join, HfClient};
 use crate::registry::{ConfigRef, ModelEntry, ModelFormat, ModelSource, TokenizerRef};
 use crate::types::{ChatMessage, ChatRequest, Role, StreamEvent, Usage};
 
-const LLAMA_GGUF_CONTEXT: usize = 4096;
-const QWEN2_GGUF_CONTEXT: usize = 8192;
-const SAFETENSORS_CONTEXT: usize = 8192;
 const PROVIDER_ID: &str = "local";
 const PROVIDER_NAME: &str = "Local · candle";
 
@@ -326,11 +323,7 @@ fn inspect_gguf_metadata(path: &Path) -> Result<(String, Vec<u32>, usize), CoreE
             }
         }
     }
-    let declared_ctx = metadata_u32(&content.metadata, &format!("{arch}.context_length")).unwrap_or(4096) as usize;
-    let context = match arch.as_str() {
-        "llama" => declared_ctx.min(LLAMA_GGUF_CONTEXT),
-        _ => declared_ctx.min(QWEN2_GGUF_CONTEXT),
-    };
+    let context = metadata_u32(&content.metadata, &format!("{arch}.context_length")).unwrap_or(4096) as usize;
     Ok((arch, eos, context.max(128)))
 }
 
@@ -502,7 +495,7 @@ fn load_safetensors_model(
         .map_err(|e| lerr("cannot read config.json", e))?;
     let llama_config: llama::LlamaConfig = serde_json::from_str(&config_text)
         .map_err(|e| lerr("cannot parse Llama config.json", e))?;
-    let max_context = llama_config.max_position_embeddings.min(SAFETENSORS_CONTEXT).max(128);
+    let max_context = llama_config.max_position_embeddings.max(128);
     let config = llama_config.into_config(false);
     let vb = unsafe {
         VarBuilder::from_mmaped_safetensors(weights, DType::F32, device)
@@ -572,9 +565,9 @@ fn run_blocking(
                 eos = collect_eos(base_eos.clone(), &tokenizer);
                 context_limit = match guard.as_ref() {
                     Some(CachedModel { model: LoadedModel::LlamaSafe { config, .. }, .. }) => {
-                        config.max_position_embeddings.min(SAFETENSORS_CONTEXT).max(128)
+                        config.max_position_embeddings.max(128)
                     }
-                    _ => SAFETENSORS_CONTEXT,
+                    _ => 4096,
                 };
             }
         }
@@ -592,9 +585,15 @@ fn run_blocking(
             .map_err(|e| lerr("cannot reset Llama cache", e))?;
     }
     let sampling = request.sampling.clamped();
-    // 0 means "no limit from Nitrogen": use the whole remaining local context window.
-    let requested_new = if sampling.max_tokens == 0 { context_limit } else { sampling.max_tokens as usize };
-    let reserve = requested_new.min(context_limit.saturating_sub(32).max(1));
+    // 0 means "no limit from Nitrogen": keep the whole prompt and generate until the
+    // model's own context window is full or the model stops. An explicit limit is only
+    // used by the localhost endpoint, where the client chose it.
+    let requested_new = sampling.max_tokens as usize;
+    let reserve = if requested_new == 0 {
+        0
+    } else {
+        requested_new.min(context_limit.saturating_sub(1)).max(1)
+    };
     let max_prompt = context_limit.saturating_sub(reserve).max(1);
     let mut truncated = false;
     if prompt_ids.len() > max_prompt {
@@ -602,7 +601,12 @@ fn run_blocking(
         prompt_ids.drain(0..drop_count);
         truncated = true;
     }
-    let max_new = requested_new.min(context_limit.saturating_sub(prompt_ids.len())).max(1);
+    let remaining = context_limit.saturating_sub(prompt_ids.len());
+    let max_new = if requested_new == 0 {
+        remaining.max(1)
+    } else {
+        requested_new.min(remaining).max(1)
+    };
     if truncated {
         let _ = blocking_send(
             &tx,

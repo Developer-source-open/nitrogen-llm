@@ -491,8 +491,14 @@ impl Nitrogen {
         }
     }
 
-    pub async fn hf_search(&self, query: &str, gguf_only: bool, limit: usize) -> Result<Vec<HfModelSummary>, CoreError> {
-        self.hf.search(query, gguf_only, limit).await
+    pub async fn hf_search(
+        &self,
+        query: &str,
+        gguf_only: bool,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<HfSearchPage, CoreError> {
+        self.hf.search(query, gguf_only, limit, cursor).await
     }
 
     pub async fn hf_resolve(&self, repo_id: &str) -> Result<HfResolution, CoreError> {

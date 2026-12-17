@@ -2,14 +2,14 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use reqwest::header::ACCEPT;
+use reqwest::header::{ACCEPT, LINK};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::error::CoreError;
-use crate::types::{HfFileInfo, HfModelSummary, StreamEvent};
+use crate::types::{HfFileInfo, HfModelSummary, HfSearchPage, StreamEvent};
 
 const HF_API: &str = "https://huggingface.co/api";
 const HF_WEB: &str = "https://huggingface.co";
@@ -46,12 +46,17 @@ impl HfClient {
         self.cache_root.join(safe_segment(key))
     }
 
-    pub async fn search(&self, query: &str, gguf_only: bool, limit: usize) -> Result<Vec<HfModelSummary>, CoreError> {
+    pub async fn search(
+        &self,
+        query: &str,
+        gguf_only: bool,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<HfSearchPage, CoreError> {
         let mut params: Vec<(&str, String)> = vec![
-            ("pipeline_tag", "text-generation".to_string()),
             ("sort", "downloads".to_string()),
             ("direction", "-1".to_string()),
-            ("limit", limit.clamp(1, 50).to_string()),
+            ("limit", limit.clamp(1, 100).to_string()),
         ];
         let trimmed = query.trim();
         if !trimmed.is_empty() {
@@ -59,6 +64,9 @@ impl HfClient {
         }
         if gguf_only {
             params.push(("filter", "gguf".to_string()));
+        }
+        if let Some(cursor) = cursor.map(str::trim).filter(|c| !c.is_empty()) {
+            params.push(("cursor", cursor.to_string()));
         }
         let response = tokio::time::timeout(
             CATALOG_TIMEOUT,
@@ -68,6 +76,11 @@ impl HfClient {
         .map_err(|_| CoreError::HuggingFace("search request timed out".to_string()))?
         .map_err(|e| CoreError::HuggingFace(format!("search failed: {e}")))?;
         let status = response.status();
+        let next_cursor = if status.is_success() {
+            next_cursor_from_link(response.headers().get(LINK).and_then(|value| value.to_str().ok()))
+        } else {
+            None
+        };
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(hf_status_error(status.as_u16(), &text));
@@ -77,27 +90,30 @@ impl HfClient {
         let items = value
             .as_array()
             .ok_or_else(|| CoreError::HuggingFace("search returned an unexpected shape".to_string()))?;
-        Ok(items
-            .iter()
-            .filter_map(|item| {
-                let id = item.get("id")?.as_str()?.to_string();
-                let downloads = item.get("downloads").and_then(Value::as_u64).unwrap_or(0);
-                let likes = item.get("likes").and_then(Value::as_u64).unwrap_or(0);
-                let pipeline_tag = item.get("pipeline_tag").and_then(Value::as_str).map(str::to_string);
-                let gated = parse_gated(item.get("gated"));
-                let tags = item
-                    .get("tags")
-                    .and_then(Value::as_array)
-                    .map(|tags| tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
-                let last_modified = item
-                    .get("lastModified")
-                    .or_else(|| item.get("last_modified"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                Some(HfModelSummary { id, downloads, likes, pipeline_tag, gated, tags, last_modified })
-            })
-            .collect())
+        Ok(HfSearchPage {
+            items: items
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_string();
+                    let downloads = item.get("downloads").and_then(Value::as_u64).unwrap_or(0);
+                    let likes = item.get("likes").and_then(Value::as_u64).unwrap_or(0);
+                    let pipeline_tag = item.get("pipeline_tag").and_then(Value::as_str).map(str::to_string);
+                    let gated = parse_gated(item.get("gated"));
+                    let tags = item
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|tags| tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let last_modified = item
+                        .get("lastModified")
+                        .or_else(|| item.get("last_modified"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    Some(HfModelSummary { id, downloads, likes, pipeline_tag, gated, tags, last_modified })
+                })
+                .collect(),
+            next_cursor,
+        })
     }
 
     pub async fn repo_info(&self, repo: &str) -> Result<HfRepoInfo, CoreError> {
@@ -399,6 +415,28 @@ fn safe_segment(value: &str) -> String {
     }
 }
 
+fn next_cursor_from_link(header: Option<&str>) -> Option<String> {
+    let header = header?;
+    for part in header.split(',') {
+        if !part.contains("rel=\"next\"") && !part.contains("rel=next") {
+            continue;
+        }
+        let Some(start) = part.find('<') else { continue };
+        let rest = &part[start + 1..];
+        let Some(end) = rest.find('>') else { continue };
+        let Ok(url) = reqwest::Url::parse(&rest[..end]) else { continue };
+        if url.scheme() != "https" || url.host_str() != Some("huggingface.co") {
+            continue;
+        }
+        if let Some((_, cursor)) = url.query_pairs().find(|(key, _)| key == "cursor") {
+            if !cursor.is_empty() {
+                return Some(cursor.into_owned());
+            }
+        }
+    }
+    None
+}
+
 fn parse_gated(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(b)) => *b,
@@ -461,6 +499,24 @@ mod tests {
         assert_eq!(
             resolve_url("owner/repo", "dir/tokenizer config.json"),
             "https://huggingface.co/owner/repo/resolve/main/dir/tokenizer%20config.json"
+        );
+    }
+
+    #[test]
+    fn next_cursor_is_read_from_the_link_header() {
+        let header = "<https://huggingface.co/api/models?limit=100&sort=downloads&direction=-1&cursor=eyJkb3IiOlt7ImRvd25sb2FkcyI6MX1dfQ%3D%3D>; rel=\"next\"";
+        assert_eq!(
+            next_cursor_from_link(Some(header)).as_deref(),
+            Some("eyJkb3IiOlt7ImRvd25sb2FkcyI6MX1dfQ==")
+        );
+        assert_eq!(next_cursor_from_link(None), None);
+        assert_eq!(
+            next_cursor_from_link(Some("<https://evil.example/api/models?cursor=abc>; rel=\"next\"")),
+            None
+        );
+        assert_eq!(
+            next_cursor_from_link(Some("<https://huggingface.co/api/models?limit=100>; rel=\"prev\"")),
+            None
         );
     }
 }

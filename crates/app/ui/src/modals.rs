@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nitrogen_types::{build_custom_role, AgentMode, HfModelSummary, HfResolution, Skill, Target, ThemePref};
+use nitrogen_types::{build_custom_role, AgentMode, HfModelSummary, HfResolution, HfSearchPage, Skill, Target, ThemePref};
 use serde_json::json;
 
 use crate::api::{ComposioStatusDto, ComposioToolkitDto, ConnectLinkDto, ImportResult};
@@ -579,49 +579,109 @@ fn ModelsModal() -> impl IntoView {
 
 // ---------------------------------------------------------------- Hugging Face Hub
 
-fn hf_run_search(
-    query: String,
-    gguf_only: bool,
+#[derive(Clone, Copy)]
+struct HfSearchState {
     results: RwSignal<Option<Vec<HfModelSummary>>>,
+    next_cursor: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    loading_more: RwSignal<bool>,
     error: RwSignal<Option<String>>,
+    more_error: RwSignal<Option<String>>,
     searched: RwSignal<String>,
     searched_gguf: RwSignal<bool>,
-) {
-    busy.set(true);
-    error.set(None);
-    searched.set(query.trim().to_string());
-    searched_gguf.set(gguf_only);
-    spawn_local(async move {
-        match call::<Vec<HfModelSummary>>(
-            "hf_search",
-            json!({ "query": query, "gguf_only": gguf_only, "limit": 24 }),
-        )
-        .await
-        {
-            Ok(items) => {
-                results.set(Some(items));
-                error.set(None);
-            }
-            Err(err) => {
-                results.set(Some(Vec::new()));
-                error.set(Some(err));
-            }
+}
+
+impl HfSearchState {
+    fn run(self, query: String, gguf_only: bool) {
+        if self.busy.get_untracked() || self.loading_more.get_untracked() {
+            return;
         }
-        busy.set(false);
-    });
+        self.busy.set(true);
+        self.error.set(None);
+        self.more_error.set(None);
+        self.searched.set(query.trim().to_string());
+        self.searched_gguf.set(gguf_only);
+        spawn_local(async move {
+            match call::<HfSearchPage>(
+                "hf_search",
+                json!({ "query": query, "gguf_only": gguf_only, "limit": 100, "cursor": serde_json::Value::Null }),
+            )
+            .await
+            {
+                Ok(page) => {
+                    self.results.set(Some(page.items));
+                    self.next_cursor.set(page.next_cursor);
+                    self.error.set(None);
+                }
+                Err(err) => {
+                    self.results.set(Some(Vec::new()));
+                    self.next_cursor.set(None);
+                    self.error.set(Some(err));
+                }
+            }
+            self.busy.set(false);
+        });
+    }
+
+    fn load_more(self) {
+        if self.busy.get_untracked() || self.loading_more.get_untracked() {
+            return;
+        }
+        let Some(cursor) = self.next_cursor.get_untracked() else {
+            return;
+        };
+        self.loading_more.set(true);
+        self.more_error.set(None);
+        let query = self.searched.get_untracked();
+        let gguf_only = self.searched_gguf.get_untracked();
+        spawn_local(async move {
+            match call::<HfSearchPage>(
+                "hf_search",
+                json!({ "query": query, "gguf_only": gguf_only, "limit": 100, "cursor": cursor }),
+            )
+            .await
+            {
+                Ok(page) => {
+                    let HfSearchPage { items: new_items, next_cursor: new_cursor } = page;
+                    let mut items = self.results.get_untracked().unwrap_or_default();
+                    let known: std::collections::HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
+                    items.extend(new_items.into_iter().filter(|item| !known.contains(&item.id)));
+                    self.results.set(Some(items));
+                    self.next_cursor.set(new_cursor);
+                }
+                Err(err) => self.more_error.set(Some(err)),
+            }
+            self.loading_more.set(false);
+        });
+    }
 }
 
 #[component]
 fn HfModal() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
     let query = RwSignal::new(String::new());
-    let gguf_only = RwSignal::new(true);
+    let gguf_only = RwSignal::new(false);
     let results: RwSignal<Option<Vec<HfModelSummary>>> = RwSignal::new(None);
+    let next_cursor: RwSignal<Option<String>> = RwSignal::new(None);
     let busy = RwSignal::new(false);
+    let loading_more = RwSignal::new(false);
     let error: RwSignal<Option<String>> = RwSignal::new(None);
+    let more_error: RwSignal<Option<String>> = RwSignal::new(None);
     let searched = RwSignal::new(String::new());
-    let searched_gguf = RwSignal::new(true);
+    let searched_gguf = RwSignal::new(false);
+
+    let search = HfSearchState {
+        results,
+        next_cursor,
+        busy,
+        loading_more,
+        error,
+        more_error,
+        searched,
+        searched_gguf,
+    };
+    let run_search = move |query: String, gguf: bool| search.run(query, gguf);
+    let load_more = move || search.load_more();
 
     let detail: RwSignal<Option<HfResolution>> = RwSignal::new(None);
     let detail_repo: RwSignal<Option<String>> = RwSignal::new(None);
@@ -632,7 +692,7 @@ fn HfModal() -> impl IntoView {
     let detail_view = RwSignal::new(false);
 
     Effect::new(move |_| {
-        hf_run_search(String::new(), true, results, busy, error, searched, searched_gguf);
+        run_search(String::new(), false);
         spawn_local(async {
             bridge::sleep(30).await;
             bridge::focus_by_id("hf-query");
@@ -675,17 +735,27 @@ fn HfModal() -> impl IntoView {
                                             id="hf-query"
                                             class="text-input"
                                             type="search"
-                                            placeholder="Search public models by name, owner or keyword…"
+                                            placeholder="Search the live catalog by name, owner or keyword…"
                                             aria-label="Search Hugging Face models"
                                             prop:value=move || query.get()
                                             on:input=move |ev| query.set(event_target_value(&ev))
                                             on:keydown=move |ev| {
                                                 if ev.key() == "Enter" {
                                                     ev.prevent_default();
-                                                    hf_run_search(query.get_untracked(), gguf_only.get_untracked(), results, busy, error, searched, searched_gguf);
+                                                    run_search(query.get_untracked(), gguf_only.get_untracked());
                                                 }
                                             }
                                         />
+                                        <button
+                                            class="icon-btn hf-refresh"
+                                            type="button"
+                                            aria-label="Refresh Hugging Face results"
+                                            title="Refresh live results"
+                                            disabled=move || busy.get() || loading_more.get()
+                                            on:click=move |_| run_search(query.get_untracked(), gguf_only.get_untracked())
+                                        >
+                                            <Icon name="refresh" size=14/>
+                                        </button>
                                     </div>
                                     <div class="hf-controls">
                                         <label class="check">
@@ -698,24 +768,24 @@ fn HfModal() -> impl IntoView {
                                         </label>
                                         <button
                                             class="btn btn-primary"
-                                            disabled=move || busy.get()
-                                            on:click=move |_| hf_run_search(query.get_untracked(), gguf_only.get_untracked(), results, busy, error, searched, searched_gguf)
+                                            disabled=move || busy.get() || loading_more.get()
+                                            on:click=move |_| run_search(query.get_untracked(), gguf_only.get_untracked())
                                         >"Search"</button>
                                     </div>
-                                    <p class="hf-hint">"Public Hub API, no token. Searches text-generation models; the GGUF filter finds repos that usually run in-process."</p>
+                                    <p class="hf-hint">"Public Hub API, no token. Searches the entire live public model catalog, not only text generation. Check GGUF only to find repos that usually run in-process."</p>
                                 </div>
                                 <div class="hf-list">
                                     {move || {
                                         if busy.get() {
                                             return view! {
-                                                <div class="pick-loading" role="status"><span class="pulse-dot"></span><span>"Searching the public Hugging Face Hub…"</span></div>
+                                                <div class="pick-loading" role="status"><span class="pulse-dot"></span><span>"Searching the live Hugging Face catalog…"</span></div>
                                             }.into_any();
                                         }
                                         if let Some(err) = error.get() {
                                             return view! {
                                                 <div class="pick-empty">
                                                     <p class="form-error">{format!("Search failed: {err}")}</p>
-                                                    <button class="btn" on:click=move |_| hf_run_search(query.get_untracked(), gguf_only.get_untracked(), results, busy, error, searched, searched_gguf)>"Try again"</button>
+                                                    <button class="btn" on:click=move |_| run_search(query.get_untracked(), gguf_only.get_untracked())>"Try again"</button>
                                                 </div>
                                             }.into_any();
                                         }
@@ -723,18 +793,19 @@ fn HfModal() -> impl IntoView {
                                             return view! { <div class="pick-loading">"Search has not run yet."</div> }.into_any();
                                         };
                                         let head = if searched.get().is_empty() {
-                                            format!("Popular public text-generation models{}", if searched_gguf.get() { " (GGUF)" } else { "" })
+                                            format!("Popular live Hugging Face models{}", if searched_gguf.get() { " (GGUF)" } else { "" })
                                         } else {
                                             format!("Results for “{}”{}", searched.get(), if searched_gguf.get() { " (GGUF only)" } else { "" })
                                         };
                                         if items.is_empty() {
                                             return view! {
                                                 <div class="pick-empty">
-                                                    <p class="modal-note">{format!("No public models matched. Try a shorter name, the owner/name, or uncheck GGUF only.")}</p>
+                                                    <p class="modal-note">"No public models matched. Try a shorter name, the owner/name, or uncheck GGUF only."</p>
                                                 </div>
                                             }.into_any();
                                         }
                                         let shown = items.len();
+                                        let has_more = next_cursor.get().is_some();
                                         let rows = items.into_iter().map(|item| {
                                             let repo = item.id.clone();
                                             let is_gguf = item.id.to_ascii_lowercase().contains("gguf") || item.tags.iter().any(|t| t.eq_ignore_ascii_case("gguf"));
@@ -756,8 +827,18 @@ fn HfModal() -> impl IntoView {
                                             }
                                         }).collect_view();
                                         view! {
-                                            <div class="hf-list-head">{format!("{head} · {shown} shown")}</div>
+                                            <div class="hf-list-head">{format!("{head} · {shown} shown{}", if has_more { " · more available" } else { "" })}</div>
                                             {rows}
+                                            {has_more.then(|| view! {
+                                                <div class="hf-more">
+                                                    {move || more_error.get().map(|err| view! {
+                                                        <p class="form-error">{format!("Could not load more: {err}")}</p>
+                                                    })}
+                                                    <button class="btn" disabled=move || loading_more.get() || busy.get() on:click=move |_| load_more()>
+                                                        {move || if loading_more.get() { "Loading more…" } else { "Load more" }}
+                                                    </button>
+                                                </div>
+                                            })}
                                         }.into_any()
                                     }}
                                 </div>

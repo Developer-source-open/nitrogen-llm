@@ -299,6 +299,13 @@ pub struct HfModelSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfSearchPage {
+    pub items: Vec<HfModelSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HfFileInfo {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +533,8 @@ impl Settings {
     pub fn sanitized(&self) -> Self {
         let mut next = self.clone();
         next.sampling = self.sampling.clamped();
+        // Nitrogen never applies an app-side output token cap; ignore any saved limit.
+        next.sampling.max_tokens = 0;
         if next.endpoint_port < 1024 {
             next.endpoint_port = 11435;
         }
@@ -698,5 +707,13 @@ mod tests {
         assert_eq!(second.id, "custom-security-auditor-2");
         let duplicate_name = build_custom_role(&with_custom, "security auditor", "", "Check again").unwrap_err();
         assert!(duplicate_name.contains("already exists"));
+    }
+
+    #[test]
+    fn settings_sanitizer_clears_saved_token_limit() {
+        let mut settings = Settings::default();
+        settings.sampling.max_tokens = 512;
+        let clean = settings.sanitized();
+        assert_eq!(clean.sampling.max_tokens, 0);
     }
 }
