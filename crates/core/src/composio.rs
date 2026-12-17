@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use crate::error::CoreError;
 
 pub const COMPOSIO_BASE_URL: &str = "https://backend.composio.dev/api/v3.1";
-const MAX_TOOL_OUTPUT_CHARS: usize = 12_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectedAccount {
@@ -154,6 +153,32 @@ impl ComposioClient {
         })
     }
 
+    async fn list_all(&self, path: &str, base_query: &[(&str, &str)], page_limit: &str) -> Result<Vec<Value>, CoreError> {
+        let mut items: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query: Vec<(&str, &str)> = base_query.to_vec();
+            query.push(("limit", page_limit));
+            if let Some(current) = cursor.as_deref() {
+                query.push(("cursor", current));
+            }
+            let value = self.request(Method::GET, path, &query, None).await?;
+            if let Some(page) = value.get("items").and_then(Value::as_array) {
+                items.extend(page.iter().cloned());
+            }
+            let next = value
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_string);
+            match next {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(items)
+    }
+
     pub async fn verify(&self) -> Result<(), CoreError> {
         self.request(Method::GET, "/connected_accounts", &[("limit", "1")], None)
             .await
@@ -161,35 +186,22 @@ impl ComposioClient {
     }
 
     pub async fn accounts(&self) -> Result<Vec<ConnectedAccount>, CoreError> {
-        let value = self
-            .request(
-                Method::GET,
-                "/connected_accounts",
-                &[("user_ids", self.user_id.as_str()), ("limit", "100")],
-                None,
-            )
-            .await?;
-        let mut accounts: Vec<ConnectedAccount> = value
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let id = item.get("id")?.as_str()?.to_string();
-                        let toolkit = item
-                            .get("toolkit")
-                            .and_then(|t| t.get("slug"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let status = item.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN").to_string();
-                        let alias = item.get("alias").and_then(Value::as_str).map(str::to_string);
-                        Some(ConnectedAccount { id, toolkit, status, alias })
-                    })
-                    .collect()
+        let items = self.list_all("/connected_accounts", &[("user_ids", self.user_id.as_str())], "100").await?;
+        let mut accounts: Vec<ConnectedAccount> = items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id")?.as_str()?.to_string();
+                let toolkit = item
+                    .get("toolkit")
+                    .and_then(|t| t.get("slug"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN").to_string();
+                let alias = item.get("alias").and_then(Value::as_str).map(str::to_string);
+                Some(ConnectedAccount { id, toolkit, status, alias })
             })
-            .unwrap_or_default();
+            .collect();
         accounts.sort_by(|a, b| (a.status != "ACTIVE").cmp(&(b.status != "ACTIVE")).then_with(|| a.toolkit.cmp(&b.toolkit)));
         Ok(accounts)
     }
@@ -202,29 +214,23 @@ impl ComposioClient {
     }
 
     pub async fn toolkits(&self, search: &str) -> Result<Vec<ComposioToolkit>, CoreError> {
-        let search: String = search.trim().chars().take(120).collect();
-        let mut query: Vec<(&str, &str)> = vec![("limit", "60"), ("sort_by", "usage")];
+        let search = search.trim();
+        let mut base: Vec<(&str, &str)> = vec![("sort_by", "usage")];
         if !search.is_empty() {
-            query.push(("search", search.as_str()));
+            base.push(("search", search));
         }
-        let value = self.request(Method::GET, "/toolkits", &query, None).await?;
-        let toolkits = value
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let slug = item.get("slug")?.as_str()?.to_string();
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or(&slug).to_string();
-                        let description = item.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-                        let tools_count = item.get("tools_count").and_then(Value::as_u64).unwrap_or(0);
-                        let no_auth = item.get("no_auth").and_then(Value::as_bool).unwrap_or(false);
-                        Some(ComposioToolkit { slug, name, description, tools_count, no_auth })
-                    })
-                    .collect()
+        let items = self.list_all("/toolkits", &base, "1000").await?;
+        let toolkits = items
+            .iter()
+            .filter_map(|item| {
+                let slug = item.get("slug")?.as_str()?.to_string();
+                let name = item.get("name").and_then(Value::as_str).unwrap_or(&slug).to_string();
+                let description = item.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+                let tools_count = item.get("tools_count").and_then(Value::as_u64).unwrap_or(0);
+                let no_auth = item.get("no_auth").and_then(Value::as_bool).unwrap_or(false);
+                Some(ComposioToolkit { slug, name, description, tools_count, no_auth })
             })
-            .unwrap_or_default();
+            .collect();
         Ok(toolkits)
     }
 
@@ -232,30 +238,25 @@ impl ComposioClient {
         if enabled_toolkits.is_empty() {
             return Ok(Vec::new());
         }
-        let search: String = search.trim().chars().take(120).collect();
+        let search = search.trim();
         let allowed: Vec<String> = enabled_toolkits.iter().map(|t| t.trim().to_ascii_lowercase()).collect();
         let mut seen = std::collections::HashSet::new();
         let mut tools: Vec<ComposioTool> = Vec::new();
         // Query each enabled toolkit explicitly so a busy global catalog cannot hide its tools.
-        // Bound the fan-out per search; the agent can narrow its query instead of scanning everything.
-        for raw in enabled_toolkits.iter().take(12) {
+        for raw in enabled_toolkits {
             let toolkit_slug = raw.trim().to_ascii_lowercase();
             if validate_toolkit_slug(&toolkit_slug).is_err() {
                 continue;
             }
-            let mut query: Vec<(&str, &str)> = vec![
-                ("limit", "25"),
+            let mut base: Vec<(&str, &str)> = vec![
                 ("toolkit_versions", "latest"),
                 ("toolkit_slug", toolkit_slug.as_str()),
             ];
             if !search.is_empty() {
-                query.push(("query", search.as_str()));
+                base.push(("query", search));
             }
-            let value = self.request(Method::GET, "/tools", &query, None).await?;
-            let Some(items) = value.get("items").and_then(Value::as_array) else {
-                continue;
-            };
-            for item in items {
+            let items = self.list_all("/tools", &base, "1000").await?;
+            for item in &items {
                 let Some(slug) = item.get("slug").and_then(Value::as_str).map(str::to_string) else {
                     continue;
                 };
@@ -284,16 +285,9 @@ impl ComposioClient {
                     .or_else(|| item.get("human_description"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .chars()
-                    .take(600)
-                    .collect();
-                let parameters = bounded_parameters(
-                    item.get("input_parameters").cloned().unwrap_or_else(|| json!({"type": "object"})),
-                );
+                    .to_string();
+                let parameters = item.get("input_parameters").cloned().unwrap_or_else(|| json!({"type": "object"}));
                 tools.push(ComposioTool { slug, name, description, toolkit, toolkit_name, parameters });
-                if tools.len() >= 25 {
-                    return Ok(tools);
-                }
             }
         }
         Ok(tools)
@@ -340,30 +334,18 @@ impl ComposioClient {
         let ok = value.get("successful").and_then(Value::as_bool).unwrap_or(false);
         let error = value.get("error").and_then(Value::as_str).unwrap_or("").to_string();
         let data = value.get("data").cloned().unwrap_or(Value::Null);
-        let mut content = if ok {
+        let content = if ok {
             serde_json::to_string(&data).unwrap_or_else(|_| data.to_string())
         } else {
             format!("Error: {}", if error.is_empty() { "Composio reported the tool call failed." } else { &error })
         };
-        if content.chars().count() > MAX_TOOL_OUTPUT_CHARS {
-            content = content.chars().take(MAX_TOOL_OUTPUT_CHARS).collect::<String>();
-            content.push_str("\n… [tool output truncated after 12000 characters]");
-        }
         Ok(ToolOutcome { ok, content })
     }
 
     pub async fn connect_link(&self, toolkit_slug: &str) -> Result<ConnectLink, CoreError> {
         let toolkit = toolkit_slug.trim().to_ascii_lowercase();
         validate_toolkit_slug(&toolkit)?;
-        let configs = self
-            .request(
-                Method::GET,
-                "/auth_configs",
-                &[("toolkit_slug", toolkit.as_str()), ("limit", "50")],
-                None,
-            )
-            .await?;
-        let items = configs.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+        let items = self.list_all("/auth_configs", &[("toolkit_slug", toolkit.as_str())], "200").await?;
         let pick = items
             .iter()
             .find(|item| {
@@ -424,19 +406,6 @@ fn error_message(body: &str) -> String {
         "empty error response".to_string()
     } else {
         trimmed.chars().take(300).collect()
-    }
-}
-
-fn bounded_parameters(value: Value) -> Value {
-    const MAX_SCHEMA_CHARS: usize = 6_000;
-    let text = value.to_string();
-    if text.chars().count() <= MAX_SCHEMA_CHARS {
-        value
-    } else {
-        json!({
-            "type": "object",
-            "description": "Input schema omitted because it is larger than 6000 characters. Ask the user to check the tool in Composio."
-        })
     }
 }
 
@@ -545,5 +514,149 @@ mod tests {
         let msg = error_message(r#"{"error":{"message":"invalid key","code":401}}"#);
         assert_eq!(msg, "invalid key");
         assert!(error_message(&"x".repeat(1000)).chars().count() <= 300);
+    }
+
+    #[tokio::test]
+    async fn tools_paginate_all_pages_and_keep_full_schema_and_output() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Query, State};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        type Log = Arc<Mutex<Vec<HashMap<String, String>>>>;
+        type ToolState = (Log, String, Value);
+
+        async fn tools_handler(
+            State((log, desc, schema)): State<ToolState>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            log.lock().unwrap().push(query.clone());
+            if query.get("cursor").map(String::as_str) == Some("page2") {
+                Json(json!({
+                    "items": [{
+                        "slug": "GMAIL_GET_TWO",
+                        "name": "Two",
+                        "toolkit": {"slug": "gmail", "name": "Gmail"},
+                        "description": "second",
+                        "input_parameters": {"type": "object"}
+                    }],
+                    "next_cursor": null
+                }))
+            } else {
+                Json(json!({
+                    "items": [{
+                        "slug": "GMAIL_GET_ONE",
+                        "name": "One",
+                        "toolkit": {"slug": "gmail", "name": "Gmail"},
+                        "description": desc,
+                        "input_parameters": schema
+                    }],
+                    "next_cursor": "page2"
+                }))
+            }
+        }
+
+        async fn execute_handler() -> Json<Value> {
+            Json(json!({"successful": true, "data": "o".repeat(20_000)}))
+        }
+
+        let big_desc = "d".repeat(900);
+        let big_schema = json!({"type": "object", "properties": {"payload": {"type": "string", "description": "s".repeat(7000)}}});
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let state: ToolState = (log.clone(), big_desc.clone(), big_schema.clone());
+        let app = Router::new()
+            .route("/tools", get(tools_handler))
+            .route("/tools/execute/GMAIL_GET_BIG", post(execute_handler))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = ComposioClient::with_base_url(
+            crate::providers::openai_compat::http_client().unwrap(),
+            format!("http://{addr}"),
+            "test-key",
+            "user-1",
+        );
+        let tools = client.tools("", &["gmail".to_string()]).await.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].slug, "GMAIL_GET_ONE");
+        assert_eq!(tools[0].description, big_desc);
+        assert_eq!(tools[0].parameters, big_schema);
+        assert_eq!(tools[1].slug, "GMAIL_GET_TWO");
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].get("toolkit_slug").map(String::as_str), Some("gmail"));
+        assert_eq!(calls[0].get("limit").map(String::as_str), Some("1000"));
+        assert_eq!(calls[1].get("cursor").map(String::as_str), Some("page2"));
+        let outcome = client.execute_tool("GMAIL_GET_BIG", json!({}), &["gmail".to_string()]).await.unwrap();
+        assert!(outcome.ok);
+        assert!(outcome.content.len() > 20_000);
+    }
+
+    #[tokio::test]
+    async fn connect_link_paginates_auth_configs_with_endpoint_page_limit() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Query, State};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        async fn auth_configs_handler(
+            State(log): State<Arc<Mutex<Vec<HashMap<String, String>>>>>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            log.lock().unwrap().push(query.clone());
+            if query.get("cursor").map(String::as_str) == Some("page2") {
+                Json(json!({
+                    "items": [{"id": "cfg-enabled", "is_composio_managed": true, "status": "ENABLED"}],
+                    "next_cursor": null
+                }))
+            } else {
+                Json(json!({
+                    "items": [{"id": "cfg-disabled", "is_composio_managed": true, "status": "DISABLED"}],
+                    "next_cursor": "page2"
+                }))
+            }
+        }
+
+        async fn link_handler(Json(body): Json<Value>) -> Json<Value> {
+            assert_eq!(body["auth_config_id"], "cfg-enabled");
+            Json(json!({
+                "redirect_url": "https://backend.composio.dev/connect?token=abc",
+                "connected_account_id": "acct-1",
+                "expires_at": "2026-12-18T00:00:00Z"
+            }))
+        }
+
+        let log: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/auth_configs", get(auth_configs_handler))
+            .route("/connected_accounts/link", post(link_handler))
+            .with_state(log.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = ComposioClient::with_base_url(
+            crate::providers::openai_compat::http_client().unwrap(),
+            format!("http://{addr}"),
+            "test-key",
+            "user-1",
+        );
+        let link = client.connect_link("gmail").await.unwrap();
+        assert_eq!(link.connected_account_id, "acct-1");
+        assert!(link.redirect_url.starts_with("https://backend.composio.dev/"));
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].get("limit").map(String::as_str), Some("200"));
+        assert_eq!(calls[1].get("cursor").map(String::as_str), Some("page2"));
     }
 }

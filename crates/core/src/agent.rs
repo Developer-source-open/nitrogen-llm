@@ -13,16 +13,6 @@ use crate::types::{
     Usage,
 };
 
-/// Loop guard, not a usage quota: after this many tool rounds the agent must answer without tools.
-pub const MAX_TOOL_ROUNDS: usize = 12;
-const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_READ_LINES: usize = 1000;
-const DEFAULT_READ_LINES: usize = 200;
-const MAX_WRITE_BYTES: usize = 512 * 1024;
-const MAX_LIST_ENTRIES: usize = 200;
-const MAX_SKILL_PROMPT_CHARS: usize = 40_000;
-const MAX_TOOL_CALLS_PER_ROUND: usize = 16;
-
 pub struct AgentOptions {
     pub workspace: Option<PathBuf>,
     pub allow_writes: bool,
@@ -64,15 +54,6 @@ async fn emit(tx: &mpsc::Sender<StreamEvent>, cancel: &CancellationToken, event:
     tx.send(event).await.map_err(|_| cancelled_error(Vec::new()))
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
 // ---------------------------------------------------------------- tool definitions
 
 fn local_tools() -> Vec<ToolSpec> {
@@ -90,7 +71,7 @@ fn local_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a UTF-8 text file inside the agent workspace. Returns up to 200 lines by default; pass start_line and end_line (1-based, at most 1000 lines per call) to read another range.".into(),
+            description: "Read a UTF-8 text file inside the agent workspace. Returns the whole file, or the line range selected by start_line and end_line (1-based).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -232,12 +213,7 @@ fn list_dir(root: &Path, args: &Value, denied: Option<&Path>) -> Result<(String,
     }
     let mut entries: Vec<(bool, String, u64)> = Vec::new();
     let read = std::fs::read_dir(&dir).map_err(|e| format!("Could not list folder: {e}"))?;
-    let mut total = 0usize;
     for entry in read.flatten() {
-        total += 1;
-        if entries.len() >= MAX_LIST_ENTRIES {
-            continue;
-        }
         let name = entry.file_name().to_string_lossy().to_string();
         let meta = entry.metadata().ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
@@ -245,13 +221,10 @@ fn list_dir(root: &Path, args: &Value, denied: Option<&Path>) -> Result<(String,
         entries.push((is_dir, name, size));
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    let mut lines: Vec<String> = entries
+    let lines: Vec<String> = entries
         .iter()
         .map(|(is_dir, name, size)| if *is_dir { format!("{name}/") } else { format!("{name} ({size} bytes)") })
         .collect();
-    if total > entries.len() {
-        lines.push(format!("… {} more entries not shown", total - entries.len()));
-    }
     let shown = entries.len();
     let body = if lines.is_empty() { "(empty folder)".to_string() } else { lines.join("\n") };
     Ok((body, format!("Listed {shown} entries in {rel}")))
@@ -267,13 +240,6 @@ fn read_file(root: &Path, args: &Value, denied: Option<&Path>) -> Result<(String
     if !meta.is_file() {
         return Err("That path is not a file.".into());
     }
-    if meta.len() > MAX_READ_BYTES {
-        return Err(format!(
-            "File is too large to read through the agent tool ({} bytes; maximum {} bytes).",
-            meta.len(),
-            MAX_READ_BYTES
-        ));
-    }
     let text = std::fs::read_to_string(&path).map_err(|_| "File is not UTF-8 text or could not be read.".to_string())?;
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
@@ -286,8 +252,8 @@ fn read_file(root: &Path, args: &Value, denied: Option<&Path>) -> Result<(String
     }
     let requested_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
     let end = match requested_end {
-        Some(end) => end.max(start).min(total).min(start.saturating_add(MAX_READ_LINES - 1)),
-        None => total.min(start.saturating_add(DEFAULT_READ_LINES - 1)),
+        Some(end) => end.max(start).min(total),
+        None => total,
     };
     let body = lines[start - 1..end].join("\n");
     let header = format!("[lines {start}-{end} of {total}]\n");
@@ -302,9 +268,6 @@ fn write_file(root: &Path, args: &Value, allow_writes: bool, denied: Option<&Pat
     let content = args.get("content").and_then(Value::as_str).ok_or_else(|| "write_file needs string content.".to_string())?;
     if rel.trim().is_empty() {
         return Err("write_file needs a path.".into());
-    }
-    if content.len() > MAX_WRITE_BYTES {
-        return Err(format!("Content is too large for one write ({} bytes; maximum {} bytes).", content.len(), MAX_WRITE_BYTES));
     }
     let (path, label) = resolve_for_write(root, rel, denied)?;
     std::fs::write(&path, content.as_bytes()).map_err(|e| format!("Could not write file: {e}"))?;
@@ -362,7 +325,6 @@ async fn execute_tool(
                         let count = tools.len();
                         let rows: Vec<Value> = tools
                             .into_iter()
-                            .take(10)
                             .map(|tool| {
                                 json!({
                                     "tool_slug": tool.slug,
@@ -383,12 +345,7 @@ async fn execute_tool(
                         } else {
                             serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
                         };
-                        let summary = if count > 10 {
-                            format!("Found {count} Composio tools (showing up to 10)")
-                        } else {
-                            format!("Found {count} Composio tools")
-                        };
-                        Ok((true, body, summary))
+                        Ok((true, body, format!("Found {count} Composio tools")))
                     }
                     Err(message) => Err(message),
                 }
@@ -414,7 +371,7 @@ async fn execute_tool(
                             let summary = if outcome.ok {
                                 format!("Ran {tool_slug}")
                             } else {
-                                format!("{tool_slug} failed: {}", truncate(&outcome.content, 140))
+                                format!("{tool_slug} failed: {}", outcome.content)
                             };
                             Ok((outcome.ok, outcome.content, summary))
                         }
@@ -428,7 +385,7 @@ async fn execute_tool(
     };
     match result {
         Ok((ok, body, summary)) => (ok, body, summary),
-        Err(message) => (false, format!("Error: {message}"), truncate(&message, 180)),
+        Err(message) => (false, format!("Error: {message}"), message),
     }
 }
 
@@ -461,20 +418,13 @@ fn build_system_prompt(options: &AgentOptions, has_workspace: bool) -> String {
     }
     if !options.skills.is_empty() {
         prompt.push_str("\n## Enabled skills\n\nThe user enabled these instruction sets. Apply a skill when its description matches the task.\n");
-        let mut budget = MAX_SKILL_PROMPT_CHARS;
         for skill in &options.skills {
-            let block = format!(
+            prompt.push_str(&format!(
                 "\n### Skill: {}\n{}\n\n{}\n",
                 skill.name,
                 if skill.description.is_empty() { "" } else { &skill.description },
                 skill.instructions.trim()
-            );
-            if block.chars().count() > budget {
-                prompt.push_str("\n(More enabled skills were omitted because the enabled skill text reached the prompt guard of 40,000 characters.)\n");
-                break;
-            }
-            budget -= block.chars().count();
-            prompt.push_str(&block);
+            ));
         }
     }
     prompt
@@ -668,15 +618,14 @@ pub async fn run_agent(
         options: &options,
     };
 
-    for round in 0..MAX_TOOL_ROUNDS {
+    loop {
         if cancel.is_cancelled() {
             return Err(cancelled_error(Vec::new()));
         }
-        let last_round = round + 1 == MAX_TOOL_ROUNDS;
         let round_request = ChatRequest {
             messages: messages.clone(),
             sampling: sampling.clone(),
-            tools: if last_round { Vec::new() } else { tools.clone() },
+            tools: tools.clone(),
         };
         let turn = if let Some((index, model)) = route.clone() {
             let provider = providers[index].clone();
@@ -775,11 +724,8 @@ pub async fn run_agent(
             turn.model.clone()
         };
 
-        let mut calls = turn.calls;
-        if calls.len() > MAX_TOOL_CALLS_PER_ROUND {
-            calls.truncate(MAX_TOOL_CALLS_PER_ROUND);
-        }
-        if !calls.is_empty() && !last_round {
+        let calls = turn.calls;
+        if !calls.is_empty() {
             messages.push(ChatMessage::with_tool_calls(turn.text.clone(), calls.clone()));
             for call in &calls {
                 if cancel.is_cancelled() {
@@ -801,8 +747,8 @@ pub async fn run_agent(
                     &cancel,
                     StreamEvent::Tool {
                         name: call.name.clone(),
-                        arguments: truncate(&call.arguments, 240),
-                        output: truncate(&summary, 240),
+                        arguments: call.arguments.clone(),
+                        output: summary,
                         ok,
                     },
                 )
@@ -812,19 +758,8 @@ pub async fn run_agent(
             continue;
         }
 
-        let finish_reason = if !calls.is_empty() && last_round {
-            Some("tool_round_guard".to_string())
-        } else {
-            turn.finish_reason.clone()
-        };
-        let mut final_text = turn.text;
-        if !calls.is_empty() && last_round {
-            let note = format!(
-                "\n\n(The agent reached the {MAX_TOOL_ROUNDS}-round tool guard while trying to call {}. It stopped tool execution; ask it to continue if needed.)",
-                calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
-            );
-            final_text.push_str(&note);
-        }
+        let finish_reason = turn.finish_reason.clone();
+        let final_text = turn.text;
         if !final_text.is_empty() {
             let _ = emit(&tx, &cancel, StreamEvent::Delta { text: final_text }).await?;
         }
@@ -843,7 +778,6 @@ pub async fn run_agent(
         .await?;
         return Ok(());
     }
-    Err(invalid_error("The agent loop ended without an answer."))
 }
 
 #[cfg(test)]
@@ -909,6 +843,26 @@ mod tests {
         let (listing, _) = list_dir(&root, &json!({}), None).unwrap();
         assert!(listing.contains("a.txt"));
         assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().contains("four"));
+    }
+
+    #[test]
+    fn workspace_tools_have_no_size_line_or_entry_caps() {
+        let (_guard, root) = temp_workspace();
+        let content = "a".repeat(2 * 1024 * 1024 + 64 * 1024);
+        write_file(&root, &json!({"path": "big.txt", "content": content}), true, None).unwrap();
+        let (body, _) = read_file(&root, &json!({"path": "big.txt"}), None).unwrap();
+        assert!(body.contains(content.as_str()));
+        assert!(body.len() > 2 * 1024 * 1024);
+        let lines = (1..=1200).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        write_file(&root, &json!({"path": "many.txt", "content": lines}), true, None).unwrap();
+        let (body, _) = read_file(&root, &json!({"path": "many.txt"}), None).unwrap();
+        assert!(body.contains("[lines 1-1200 of 1200]"));
+        assert!(body.contains("line 1200"));
+        for n in 0..250 {
+            std::fs::write(root.join(format!("entry-{n}.txt")), "x").unwrap();
+        }
+        let (listing, _) = list_dir(&root, &json!({}), None).unwrap();
+        assert!(listing.contains("entry-249.txt"));
     }
 
     #[test]

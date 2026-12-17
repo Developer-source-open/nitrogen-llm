@@ -88,6 +88,8 @@ jobs:
 
             New in 0.3.0: Agent mode runs a cloud model with workspace file tools on your computer, SKILL.md-compatible skills, and optional Composio integrations using your own Composio API key. Agent mode never downloads a model; local models stay plain chat without tools. File writes and Composio external actions are off by default, and Nitrogen's app data folder is blocked from workspace tools.
 
+            0.3.1 removes the app-side limits added in 0.3.0: agent rounds, tool calls per round, file read/write/list sizes, skill text, Composio schema/result/output caps, and the tool-call index cap. Nitrogen adds no app-side cap on agent rounds, tool calls, file size, skill text, or Composio output.
+
             These builds are unsigned. Nitrogen adds no request limit, usage limit, or history cap of its own. The free cloud providers and local hardware have their own limits. The local engine runs in-process with candle (CPU build).
           releaseDraft: false
           prerelease: false

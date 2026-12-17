@@ -5,9 +5,6 @@ use crate::error::CoreError;
 use crate::store::validate_file_id;
 use crate::types::Skill;
 
-const MAX_SKILL_FILE_BYTES: u64 = 128 * 1024;
-const MAX_INSTRUCTIONS_CHARS: usize = 32_000;
-
 const BUNDLED: &[(&str, &str)] = &[
     (
         "builtin-code-review",
@@ -143,9 +140,7 @@ pub fn parse_skill(id: &str, raw: &str, builtin: bool) -> Skill {
             .map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with('#'))
             .unwrap_or("")
-            .chars()
-            .take(180)
-            .collect();
+            .to_string();
     }
     if !has_frontmatter {
         body = trimmed.trim();
@@ -159,15 +154,15 @@ pub fn parse_skill(id: &str, raw: &str, builtin: bool) -> Skill {
     }
 }
 
-fn single_line(value: &str, max_chars: usize) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max_chars).collect()
+fn one_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn render_skill(name: &str, description: &str, instructions: &str) -> String {
     format!(
         "---\nname: {}\ndescription: {}\n---\n\n{}\n",
-        single_line(name, 80),
-        single_line(description, 400),
+        one_line(name),
+        one_line(description),
         instructions.trim()
     )
 }
@@ -189,12 +184,6 @@ pub fn list_skills(skills_dir: &Path) -> Vec<Skill> {
             continue;
         }
         let file = path.join("SKILL.md");
-        let Ok(meta) = fs::metadata(&file) else {
-            continue;
-        };
-        if meta.len() > MAX_SKILL_FILE_BYTES {
-            continue;
-        }
         let Ok(text) = fs::read_to_string(&file) else {
             continue;
         };
@@ -236,28 +225,24 @@ fn slugify(name: &str) -> String {
 }
 
 pub fn save_skill(skills_dir: &Path, name: &str, description: &str, instructions: &str) -> Result<Skill, CoreError> {
-    let name = single_line(name, 200);
-    if name.is_empty() || name.chars().count() > 80 {
-        return Err(CoreError::InvalidInput("Skill name must be 1 to 80 characters.".to_string()));
+    let name = one_line(name);
+    if name.is_empty() {
+        return Err(CoreError::InvalidInput("Skill name must not be empty.".to_string()));
     }
-    let description = single_line(description, 800);
-    if description.is_empty() || description.chars().count() > 400 {
-        return Err(CoreError::InvalidInput("Skill description must be 1 to 400 characters.".to_string()));
+    let description = one_line(description);
+    if description.is_empty() {
+        return Err(CoreError::InvalidInput("Skill description must not be empty.".to_string()));
     }
     let instructions = instructions.trim();
     if instructions.is_empty() {
         return Err(CoreError::InvalidInput("Write the skill instructions before saving.".to_string()));
     }
-    if instructions.chars().count() > MAX_INSTRUCTIONS_CHARS {
-        return Err(CoreError::InvalidInput(format!(
-            "Skill instructions are limited to {MAX_INSTRUCTIONS_CHARS} characters so one skill cannot fill the context window."
-        )));
-    }
     let id = format!("{}-{}", slugify(&name), &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let dir = skills_dir.join(&id);
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("SKILL.md"), render_skill(&name, &description, instructions))?;
-    Ok(parse_skill(&id, &render_skill(&name, &description, instructions), false))
+    let rendered = render_skill(&name, &description, instructions);
+    fs::write(dir.join("SKILL.md"), &rendered)?;
+    Ok(parse_skill(&id, &rendered, false))
 }
 
 pub fn delete_skill(skills_dir: &Path, id: &str) -> Result<(), CoreError> {
@@ -305,11 +290,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_or_oversized_skill_input() {
+    fn rejects_empty_skill_input_and_accepts_large_instructions() {
         let dir = tempfile::tempdir().unwrap();
         assert!(save_skill(dir.path(), "", "d", "i").is_err());
         assert!(save_skill(dir.path(), "n", "", "i").is_err());
         assert!(save_skill(dir.path(), "n", "d", "   ").is_err());
-        assert!(save_skill(dir.path(), "n", "d", &"x".repeat(MAX_INSTRUCTIONS_CHARS + 1)).is_err());
+        let long = "x".repeat(200_000);
+        let saved = save_skill(dir.path(), "n", "d", &long).unwrap();
+        assert_eq!(saved.instructions.chars().count(), 200_000);
+        let listed = list_skills(dir.path());
+        let found = listed.iter().find(|skill| skill.id == saved.id).expect("saved skill must be listed");
+        assert_eq!(found.instructions.chars().count(), 200_000);
     }
 }

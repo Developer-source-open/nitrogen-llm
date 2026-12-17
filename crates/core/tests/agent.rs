@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 enum Step {
     Call { name: &'static str, args: Value },
+    Calls(Vec<(&'static str, Value)>),
     Final(&'static str),
 }
 
@@ -93,6 +94,28 @@ impl Provider for ScriptedProvider {
                 })
                 .await
                 .map_err(|_| CoreError::Cancelled)?;
+                tx.send(StreamEvent::Done {
+                    provider: self.id().to_string(),
+                    provider_name: self.name().to_string(),
+                    model: model.to_string(),
+                    finish_reason: Some("tool_calls".to_string()),
+                    usage: Some(Usage { prompt_tokens: Some(10), completion_tokens: Some(2), total_tokens: Some(12) }),
+                    output_tokens_est: 2,
+                })
+                .await
+                .map_err(|_| CoreError::Cancelled)?;
+            }
+            Step::Calls(items) => {
+                let calls = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, args))| ToolCall {
+                        id: format!("call-{n}-{i}"),
+                        name: name.to_string(),
+                        arguments: args.to_string(),
+                    })
+                    .collect();
+                tx.send(StreamEvent::ToolCalls { calls }).await.map_err(|_| CoreError::Cancelled)?;
                 tx.send(StreamEvent::Done {
                     provider: self.id().to_string(),
                     provider_name: self.name().to_string(),
@@ -269,6 +292,40 @@ async fn agent_mode_rejects_local_targets_without_touching_weights() {
     let weights = data.path().join("models");
     let has_weights = std::fs::read_dir(&weights).map(|mut d| d.next().is_some()).unwrap_or(false);
     assert!(!has_weights, "agent mode must not download or create local weights");
+}
+
+#[tokio::test]
+async fn agent_has_no_round_or_tool_call_cap() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut steps = vec![Step::Calls((0..20).map(|_| ("list_files", json!({}))).collect())];
+    for _ in 0..13 {
+        steps.push(Step::Call { name: "list_files", args: json!({}) });
+    }
+    steps.push(Step::Final("All 33 tool calls ran."));
+    let provider = ScriptedProvider::new(steps);
+    let nitrogen = Nitrogen::with_providers(data.path().to_path_buf(), vec![provider.clone()]).unwrap();
+    let options = AgentOptions { workspace: Some(workspace.path().to_path_buf()), ..Default::default() };
+    let (tx, rx) = mpsc::channel(128);
+    nitrogen
+        .stream_agent(&cloud_target(), request("Run every tool call"), options, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect_events(rx).await;
+    let tool_count = events.iter().filter(|e| matches!(e, StreamEvent::Tool { .. })).count();
+    assert_eq!(tool_count, 33);
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Delta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "All 33 tool calls ran.");
+    assert_eq!(provider.requests().len(), 15);
+    let second = &provider.requests()[1];
+    let tool_messages = second.messages.iter().filter(|m| m.role == Role::Tool).count();
+    assert_eq!(tool_messages, 20);
 }
 
 #[tokio::test]

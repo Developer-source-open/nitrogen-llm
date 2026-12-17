@@ -1174,7 +1174,7 @@ fn AgentModal() -> impl IntoView {
                             <p class="form-help">{format!("Enabled skills: {}. Enabled Composio toolkits: {}. External actions: {}.", settings.enabled_skills.len(), settings.composio_toolkits.len(), if settings.agent_allow_external_actions { "on" } else { "off (read-only tools only)" })}</p>
                         }
                     }}
-                    <p class="form-help" style="margin-top:8px">"The agent can run up to 12 model rounds per message; the last round has no tools so it must answer. Tool results are sent back to the cloud model. Tool steps are saved with the reply; intermediate tool messages are not kept in chat history."
+                    <p class="form-help" style="margin-top:8px">"The agent runs model and tool rounds until it answers or you stop it. Tool results are sent back to the cloud model. Tool steps are saved with the reply; intermediate tool messages are not kept in chat history."
                     </p>
                 </section>
 
@@ -1360,7 +1360,7 @@ fn SkillsModal() -> impl IntoView {
                         <label class="field-label" for="skill-instructions">"Instructions"</label>
                         <textarea id="skill-instructions" class="textarea-input" rows="6" placeholder="Step-by-step guidance the agent should follow…" prop:value=move || instructions.get() on:input=move |ev| instructions.set(event_target_value(&ev))></textarea>
                     </div>
-                    <p class="form-help">"Saved as SKILL.md in your app data folder with name, description and instructions. Up to 100 skills; each instruction set is capped at 32,000 characters."</p>
+                    <p class="form-help">"Saved as SKILL.md in your app data folder with name, description and instructions."</p>
                     <div class="modal-actions">
                         <button class="btn btn-primary" disabled=move || saving.get() on:click=create_skill>{move || if saving.get() { "Saving…" } else { "Save skill" }}</button>
                     </div>

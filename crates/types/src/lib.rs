@@ -416,16 +416,15 @@ impl Settings {
         next.agent_workspace = next
             .agent_workspace
             .map(|path| path.trim().to_string())
-            .filter(|path| !path.is_empty() && path.len() <= 4096);
+            .filter(|path| !path.is_empty());
         let clean_list = |items: Vec<String>| {
             let mut out = Vec::new();
             for item in items {
                 let item = item.trim().to_string();
-                if !item.is_empty() && item.len() <= 64 && !out.contains(&item) {
+                if !item.is_empty() && !out.contains(&item) {
                     out.push(item);
                 }
             }
-            out.truncate(100);
             out
         };
         next.enabled_skills = clean_list(next.enabled_skills);
