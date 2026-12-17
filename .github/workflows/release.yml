@@ -92,7 +92,34 @@ jobs:
 
             New in 0.4.0: Workforce mode lets the same selected cloud model work as different roles. Agent settings now switch between Individual (one agent) and Workforce (a lead plus role subagents). Built-in roles are Researcher, Builder and Reviewer; custom roles are added in Workforce roles. The lead uses delegate_task, workers can ask the lead model questions with ask_lead and report back, workers cannot delegate again, and all roles share the same model, workspace and permissions. The agent prompt now asks the model to track its own loop and progress and stop when it has enough, and repeated identical tool calls get a self-check reminder; there is still no fixed app-side round limit. Stopping a run cancels the lead and active workers.
 
-            These builds are unsigned. Nitrogen adds no request limit, usage limit, or history cap of its own. The free cloud providers and local hardware have their own limits. The local engine runs in-process with candle (CPU build).
-          releaseDraft: false
+            0.4.1 fixes the macOS installers: the app bundle is now ad-hoc signed as a whole, so opening it no longer shows "Nitrogen LLM is damaged and can't be opened" or asks you to eject the disk image. The macOS builds are still not notarized, so the first launch needs Open Anyway in System Settings → Privacy & Security.
+
+            The macOS builds are ad-hoc signed and not notarized; the Windows and Linux builds are unsigned. Nitrogen adds no request limit, usage limit, or history cap of its own. The free cloud providers and local hardware have their own limits. The local engine runs in-process with candle (CPU build).
+          releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Verify macOS bundle signature
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          dmg=$(find "target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name "Nitrogen LLM_${version}_*.dmg" -print -quit)
+          if [ -z "$dmg" ]; then
+            echo "No DMG found for version $version" >&2
+            exit 1
+          fi
+          mnt=$(mktemp -d)
+          trap 'hdiutil detach "$mnt" >/dev/null 2>&1 || true' EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+          codesign --verify --deep --strict --verbose=2 "$mnt/Nitrogen LLM.app"
+          hdiutil detach "$mnt" >/dev/null
+
+  publish:
+    name: Publish release
+    needs: bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft=false --latest

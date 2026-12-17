@@ -22,7 +22,7 @@
           <img src="/favicon.svg" width="26" height="26" alt="" />
           <span>Nitrogen LLM</span>
         </a>
-        <p class="release">Desktop builds <span>v0.4.0</span></p>
+        <p class="release">Desktop builds <span>v0.4.1</span></p>
       </header>
 
       <main>
@@ -59,21 +59,21 @@
                 <div class="build-copy">
                   <p class="build-name">Apple Silicon <span class="arch">arm64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.4.0_macos_aarch64.dmg</code>
+                    <code>nitrogen-llm_0.4.1_macos_aarch64.dmg</code>
                     <span class="size">7.2 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.4.0_macos_aarch64.dmg" download>Download .dmg</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.4.1_macos_aarch64.dmg" download>Download .dmg</a>
               </li>
               <li class="build">
                 <div class="build-copy">
                   <p class="build-name">Intel <span class="arch">x86_64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.4.0_macos_x64.dmg</code>
+                    <code>nitrogen-llm_0.4.1_macos_x64.dmg</code>
                     <span class="size">7.8 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.4.0_macos_x64.dmg" download>Download .dmg</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.4.1_macos_x64.dmg" download>Download .dmg</a>
               </li>
             </ul>
           </div>
@@ -88,11 +88,11 @@
                 <div class="build-copy">
                   <p class="build-name">Windows <span class="arch">x86_64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.4.0_windows_x64.msi</code>
+                    <code>nitrogen-llm_0.4.1_windows_x64.msi</code>
                     <span class="size">8.5 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.4.0_windows_x64.msi" download>Download .msi</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.4.1_windows_x64.msi" download>Download .msi</a>
               </li>
             </ul>
           </div>
@@ -107,21 +107,21 @@
                 <div class="build-copy">
                   <p class="build-name">Linux <span class="arch">x86_64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.4.0_linux_amd64.deb</code>
+                    <code>nitrogen-llm_0.4.1_linux_amd64.deb</code>
                     <span class="size">8.2 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.4.0_linux_amd64.deb" download>Download .deb</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.4.1_linux_amd64.deb" download>Download .deb</a>
               </li>
               <li class="build">
                 <div class="build-copy">
                   <p class="build-name">Linux <span class="arch">arm64</span></p>
                   <p class="build-meta">
-                    <code>nitrogen-llm_0.4.0_linux_arm64.deb</code>
+                    <code>nitrogen-llm_0.4.1_linux_arm64.deb</code>
                     <span class="size">7.7 MB</span>
                   </p>
                 </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.4.0_linux_arm64.deb" download>Download .deb</a>
+                <a class="get" href="/downloads/nitrogen-llm_0.4.1_linux_arm64.deb" download>Download .deb</a>
               </li>
             </ul>
           </div>
@@ -130,11 +130,11 @@
         <section class="notes" aria-label="Install notes">
           <article class="note">
             <h2>First launch</h2>
-            <p>The builds are unsigned, so the OS will show a warning the first time you open the app.</p>
+            <p>The macOS builds are ad-hoc signed but not notarized, and the Windows and Linux builds are unsigned, so the OS will show a warning the first time you open the app.</p>
             <ul>
-              <li><strong>macOS:</strong> try to open the app, then go to System Settings → Privacy &amp; Security and click Open Anyway. On macOS 14 and older, right-click the app and choose Open. Later launches open normally.</li>
+              <li><strong>macOS:</strong> try to open the app, then go to System Settings → Privacy &amp; Security and click Open Anyway. On macOS 14 and older, right-click the app and choose Open. Later launches open normally. If macOS says the app is damaged and asks you to eject the disk image, that is a 0.4.0 or older DMG with the broken bundle signature; download 0.4.1.</li>
               <li><strong>Windows:</strong> on the SmartScreen prompt, choose More info, then Run anyway.</li>
-              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.4.0_linux_amd64.deb</code> (use the arm64 file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship. The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0 boards such as Raspberry Pi 4 may not run it.</li>
+              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.4.1_linux_amd64.deb</code> (use the arm64 file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship. The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0 boards such as Raspberry Pi 4 may not run it.</li>
             </ul>
           </article>
           <article class="note">
@@ -170,23 +170,23 @@
             </p>
             <ul class="sums">
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.4.0_macos_aarch64.dmg</span>
+                <span class="sum-file">nitrogen-llm_0.4.1_macos_aarch64.dmg</span>
                 <span class="sum-hash">1bc0fe22fd94ac75a970cccd720bb5886aaed8cbbd6e145b78b2374ef9fdd42e</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.4.0_macos_x64.dmg</span>
+                <span class="sum-file">nitrogen-llm_0.4.1_macos_x64.dmg</span>
                 <span class="sum-hash">181de8c10a87bb99a244b17e5c917af7e9950965f50c1ff9fd35b53d028c9e9b</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.4.0_windows_x64.msi</span>
+                <span class="sum-file">nitrogen-llm_0.4.1_windows_x64.msi</span>
                 <span class="sum-hash">f42ee38a1512eb5b6de6728e01642400c2a0e4dea43a9a6173082595f6487859</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.4.0_linux_amd64.deb</span>
+                <span class="sum-file">nitrogen-llm_0.4.1_linux_amd64.deb</span>
                 <span class="sum-hash">7e818ac9f90bed10c866efc879257a722dfee46ffa6d1de6076e5d4e9ca99119</span>
               </li>
               <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.4.0_linux_arm64.deb</span>
+                <span class="sum-file">nitrogen-llm_0.4.1_linux_arm64.deb</span>
                 <span class="sum-hash">7b36ab4a7c31dd5e75ff54183d1f2cea3d4272aa37152fc81f8bce9401da529a</span>
               </li>
             </ul>
@@ -195,7 +195,7 @@
       </main>
 
       <footer class="footer">
-        <p>Nitrogen LLM v0.4.0 · MIT licence · Built with Rust, Tauri, and Leptos.</p>
+        <p>Nitrogen LLM v0.4.1 · MIT licence · Built with Rust, Tauri, and Leptos.</p>
         <p>No Nitrogen account. No key needed for cloud chat. No telemetry.</p>
       </footer>
     </div>
