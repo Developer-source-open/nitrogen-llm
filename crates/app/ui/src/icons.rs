@@ -72,6 +72,12 @@ pub fn Icon(#[prop(into)] name: String, #[prop(optional)] size: Option<u32>) -> 
         "book" => view! {
             <path d="M4 5h6a3 3 0 013 3v11a2.5 2.5 0 00-2.5-2.5H4V5zM20 5h-6a3 3 0 00-3 3v11a2.5 2.5 0 012.5-2.5H20V5z"/>
         }.into_any(),
+        "team" => view! {
+            <circle cx="8" cy="8" r="2.8"/>
+            <path d="M3 19a5 5 0 0110 0"/>
+            <circle cx="17" cy="9" r="2.2"/>
+            <path d="M15.5 14.2A4 4 0 0121 18"/>
+        }.into_any(),
         "clock" => view! {
             <circle cx="12" cy="12" r="8.5"/>
             <path d="M12 7v5.5l3.5 2"/>

@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nitrogen_types::{HfModelSummary, HfResolution, Skill, Target, ThemePref};
+use nitrogen_types::{build_custom_role, AgentMode, HfModelSummary, HfResolution, Skill, Target, ThemePref};
 use serde_json::json;
 
 use crate::api::{ComposioStatusDto, ComposioToolkitDto, ConnectLinkDto, ImportResult};
@@ -21,6 +21,7 @@ pub fn ModalHost() -> impl IntoView {
             Modal::Import => view! { <ImportModal/> }.into_any(),
             Modal::Settings => view! { <SettingsModal/> }.into_any(),
             Modal::Agent => view! { <AgentModal/> }.into_any(),
+            Modal::Workforce => view! { <WorkforceModal/> }.into_any(),
             Modal::Skills => view! { <SkillsModal/> }.into_any(),
             Modal::Integrations => view! { <IntegrationsModal/> }.into_any(),
         };
@@ -56,6 +57,7 @@ enum PaletteAction {
     Import,
     Settings,
     Agent,
+    Workforce,
     Skills,
     Integrations,
     Theme(ThemePref),
@@ -138,6 +140,17 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
         hint: if settings.agent_enabled { "on · cloud model + local tools".to_string() } else { "off · workspace, file writes".to_string() },
         icon: "terminal",
         action: PaletteAction::Agent,
+    });
+    items.push(PaletteItem {
+        group: "Agent",
+        label: "Workforce roles…".to_string(),
+        hint: format!(
+            "{} · {} roles",
+            if settings.agent_mode == AgentMode::Workforce { "workforce on" } else { "individual mode" },
+            settings.workforce_roles.len()
+        ),
+        icon: "team",
+        action: PaletteAction::Workforce,
     });
     items.push(PaletteItem {
         group: "Agent",
@@ -240,6 +253,7 @@ fn run_palette_action(ctx: AppCtx, action: PaletteAction) {
         PaletteAction::Import => open_import(ctx, None, 0),
         PaletteAction::Settings => ctx.modal.set(Modal::Settings),
         PaletteAction::Agent => ctx.modal.set(Modal::Agent),
+        PaletteAction::Workforce => ctx.modal.set(Modal::Workforce),
         PaletteAction::Skills => ctx.modal.set(Modal::Skills),
         PaletteAction::Integrations => ctx.modal.set(Modal::Integrations),
         PaletteAction::Theme(theme) => {
@@ -1063,6 +1077,20 @@ fn AgentModal() -> impl IntoView {
         ctx.settings.update(|s| s.agent_allow_external_actions = next);
         save_settings_now(ctx);
     };
+    let choose_individual = move |_| {
+        if ctx.streaming.get_untracked() {
+            return;
+        }
+        ctx.settings.update(|s| s.agent_mode = AgentMode::Individual);
+        save_settings_now(ctx);
+    };
+    let choose_workforce = move |_| {
+        if ctx.streaming.get_untracked() {
+            return;
+        }
+        ctx.settings.update(|s| s.agent_mode = AgentMode::Workforce);
+        save_settings_now(ctx);
+    };
     view! {
         <div class="modal" role="dialog" aria-modal="true" aria-label="Agent settings" on:click=|ev| ev.stop_propagation()>
             <div class="modal-head">
@@ -1072,7 +1100,7 @@ fn AgentModal() -> impl IntoView {
                 </button>
             </div>
             <div class="modal-body">
-                <p class="modal-lede">"Agent mode runs a cloud model that can use tools on this computer inside a workspace you choose, plus skills and Composio integrations. It never downloads a model; local models stay plain chat without tools."
+                <p class="modal-lede">"Agent mode runs a cloud model that can use tools on this computer inside a workspace you choose, plus skills and Composio integrations. Individual mode uses one agent; Workforce mode lets the same selected model act as a lead and delegate to role subagents. It never downloads a model; local models stay plain chat without tools."
                 </p>
                 <section class="settings-section">
                     <div class="switch-row">
@@ -1092,6 +1120,28 @@ fn AgentModal() -> impl IntoView {
                         <p class="form-error">"Agent mode needs a cloud model. Switch to Auto route or a cloud model in the model picker first. Local models cannot run agent tools."</p>
                     })}
                     <p class="form-help">"Cloud model, local tools. The model provider sees your prompt and the tool results it needs; file tools only reach inside the workspace folder below."</p>
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Agent mode"</h2>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                        <button
+                            class=move || if ctx.settings.get().agent_mode == AgentMode::Individual { "btn btn-primary" } else { "btn" }
+                            disabled=move || ctx.streaming.get()
+                            on:click=choose_individual
+                        >"Individual"</button>
+                        <button
+                            class=move || if ctx.settings.get().agent_mode == AgentMode::Workforce { "btn btn-primary" } else { "btn" }
+                            disabled=move || ctx.streaming.get()
+                            on:click=choose_workforce
+                        >"Workforce"</button>
+                    </div>
+                    <p class="form-help">"Individual uses one agent. Workforce uses the same selected cloud model as a lead plus role subagents. Roles only add instructions; they never add tools or permissions. Subagents can ask the lead model questions and report back; the lead model writes the final answer."</p>
+                    <div style="margin-top:10px">
+                        <button class="btn" disabled=move || ctx.streaming.get() on:click=move |_| ctx.modal.set(Modal::Workforce)>
+                            {move || format!("Manage workforce roles ({})…", ctx.settings.get().workforce_roles.len())}
+                        </button>
+                    </div>
                 </section>
 
                 <section class="settings-section">
@@ -1164,22 +1214,174 @@ fn AgentModal() -> impl IntoView {
                             tools.push("composio_search_tools");
                             tools.push("composio_execute_tool");
                         }
+                        if settings.agent_mode == AgentMode::Workforce && !settings.workforce_roles.is_empty() {
+                            tools.push("delegate_task");
+                        }
                         let tool_line = if tools.is_empty() {
                             "No tools are available yet. Set a workspace folder for file tools, or enable Composio integrations.".to_string()
                         } else {
                             format!("Tools offered to the model: {}.", tools.join(", "))
                         };
+                        let mode_line = match settings.agent_mode {
+                            AgentMode::Individual => "Mode: Individual (one agent).".to_string(),
+                            AgentMode::Workforce => format!("Mode: Workforce (lead + {} roles, all on the same selected model).", settings.workforce_roles.len()),
+                        };
                         view! {
                             <p class="detail-note">{tool_line}</p>
+                            <p class="form-help">{mode_line}</p>
                             <p class="form-help">{format!("Enabled skills: {}. Enabled Composio toolkits: {}. External actions: {}.", settings.enabled_skills.len(), settings.composio_toolkits.len(), if settings.agent_allow_external_actions { "on" } else { "off (read-only tools only)" })}</p>
                         }
                     }}
-                    <p class="form-help" style="margin-top:8px">"The agent runs model and tool rounds until it answers or you stop it. Tool results are sent back to the cloud model. Tool steps are saved with the reply; intermediate tool messages are not kept in chat history."
+                    <p class="form-help" style="margin-top:8px">"The model tracks its own progress and decides when it has enough; repeated identical calls get a self-check reminder. There is no fixed round limit. You can stop it at any time. Tool results are sent back to the cloud model. Tool steps are saved with the reply; intermediate tool messages are not kept in chat history. In Workforce mode, subagent steps and token use are included."
                     </p>
                 </section>
 
                 <div class="modal-actions">
                     <button class="btn btn-primary" on:click=move |_| close_modal(ctx)>"Done"</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+// ---------------------------------------------------------------- Workforce
+
+#[component]
+fn WorkforceModal() -> impl IntoView {
+    let ctx = expect_context::<AppCtx>();
+    let error = RwSignal::new(None::<String>);
+    let name = RwSignal::new(String::new());
+    let description = RwSignal::new(String::new());
+    let instructions = RwSignal::new(String::new());
+    let deleting = RwSignal::new(None::<String>);
+
+    let create_role = move |_| {
+        if ctx.streaming.get_untracked() {
+            error.set(Some("Stop the current reply before changing workforce roles.".to_string()));
+            return;
+        }
+        let n = name.get_untracked().trim().to_string();
+        let d = description.get_untracked().trim().to_string();
+        let ins = instructions.get_untracked().trim().to_string();
+        if n.is_empty() || ins.is_empty() {
+            error.set(Some("A role needs a name and instructions.".to_string()));
+            return;
+        }
+        let existing = ctx.settings.get_untracked().workforce_roles;
+        let role = match build_custom_role(&existing, &n, &d, &ins) {
+            Ok(role) => role,
+            Err(message) => {
+                error.set(Some(message));
+                return;
+            }
+        };
+        ctx.settings.update(|settings| settings.workforce_roles.push(role));
+        save_settings_now(ctx);
+        name.set(String::new());
+        description.set(String::new());
+        instructions.set(String::new());
+        error.set(None);
+        show_notice(ctx, "Workforce role saved. Turn on Workforce mode to let the lead agent delegate to it.");
+    };
+    let delete_role = move |id: String| {
+        if ctx.streaming.get_untracked() {
+            error.set(Some("Stop the current reply before changing workforce roles.".to_string()));
+            deleting.set(None);
+            return;
+        }
+        ctx.settings.update(|settings| settings.workforce_roles.retain(|role| role.builtin || role.id != id));
+        save_settings_now(ctx);
+        deleting.set(None);
+        error.set(None);
+        show_notice(ctx, "Workforce role removed.");
+    };
+
+    view! {
+        <div class="modal" role="dialog" aria-modal="true" aria-label="Workforce roles" on:click=|ev| ev.stop_propagation()>
+            <div class="modal-head">
+                <h1 class="modal-title">"Workforce roles"</h1>
+                <button class="icon-btn" aria-label="Close workforce roles" on:click=move |_| close_modal(ctx)>
+                    <Icon name="close" size=16/>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-lede">"Workforce mode lets the same chosen cloud model act in different roles. The lead agent can delegate a focused task to a role with the delegate_task tool. Each role subagent starts fresh, uses the same model and the same workspace and integration permissions, can ask the lead model a question with ask_lead, and reports back to the lead model. Roles only change instructions; they do not add tools, permissions or models."
+                </p>
+                <p class="modal-note">
+                    <Icon name="warning" size=13/>
+                    <span>"Role names and focus are shown to the lead model; role instructions go into the subagent prompt. Only add roles you trust. Built-in roles can be used or ignored but not deleted; custom roles can be deleted."</span>
+                </p>
+                {move || error.get().map(|err| view! { <p class="form-error">{err}</p> })}
+                <div class="pick-list">
+                    {move || {
+                        let roles = ctx.settings.get().workforce_roles;
+                        roles
+                            .into_iter()
+                            .map(|role| {
+                                let confirming = deleting.get().as_deref() == Some(role.id.as_str());
+                                let builtin = role.builtin;
+                                let id_delete = role.id.clone();
+                                let id_confirm = role.id.clone();
+                                view! {
+                                    <div class="pick-row skill-row">
+                                        <div class="skill-text">
+                                            <div class="pick-main pick-name">{role.name.clone()}</div>
+                                            <div class="skill-desc">{role.description.clone()}</div>
+                                            <div class="skill-meta">{format!("{} · {}", role.id, if builtin { "built-in" } else { "custom" })}</div>
+                                            <details>
+                                                <summary class="form-help">"Role instructions"</summary>
+                                                <div class="skill-desc" style="white-space:pre-wrap">{role.instructions.clone()}</div>
+                                            </details>
+                                        </div>
+                                        <div class="skill-actions">
+                                            {(!builtin).then(|| {
+                                                if confirming {
+                                                    view! {
+                                                        <span class="confirm-btns">
+                                                            <button class="link-danger" on:click=move |_| delete_role(id_delete.clone())>"Delete"</button>
+                                                            <button class="link-quiet" on:click=move |_| deleting.set(None)>"Keep"</button>
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <button class="row-action" aria-label=format!("Delete role {}", role.name) title="Delete role" on:click=move |_| deleting.set(Some(id_confirm.clone()))>
+                                                            <Icon name="trash" size=14/>
+                                                        </button>
+                                                    }.into_any()
+                                                }
+                                            })}
+                                        </div>
+                                    </div>
+                                }.into_any()
+                            })
+                            .collect_view()
+                    }}
+                </div>
+                <p class="form-help" style="margin-top:10px">"All roles use the currently selected cloud model. Switching the model switches every role with it."
+                </p>
+
+                <section class="settings-section" style="margin-top:16px">
+                    <h2 class="detail-label">"New role"</h2>
+                    <div class="field">
+                        <label class="field-label" for="role-name">"Name"</label>
+                        <input id="role-name" class="text-input" type="text" placeholder="Security auditor" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="role-description">"Focus (shown to the lead agent)"</label>
+                        <input id="role-description" class="text-input" type="text" placeholder="Checks access rules and reports security risks." prop:value=move || description.get() on:input=move |ev| description.set(event_target_value(&ev))/>
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="role-instructions">"Instructions (given to the subagent)"</label>
+                        <textarea id="role-instructions" class="textarea-input" rows="6" placeholder="What this role should do, what to check, and what to report to the lead model…" prop:value=move || instructions.get() on:input=move |ev| instructions.set(event_target_value(&ev))></textarea>
+                    </div>
+                    <p class="form-help">"Saved in your settings on this computer. Every role works in the same workspace and gets the same tool permissions as the lead agent."</p>
+                    <div class="modal-actions">
+                        <button class="btn btn-primary" disabled=move || ctx.streaming.get() on:click=create_role>"Save role"</button>
+                    </div>
+                </section>
+
+                <div class="modal-actions">
+                    <button class="btn" on:click=move |_| close_modal(ctx)>"Done"</button>
                 </div>
             </div>
         </div>

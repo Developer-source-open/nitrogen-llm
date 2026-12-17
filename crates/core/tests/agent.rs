@@ -18,7 +18,8 @@ use nitrogen_core::error::CoreError;
 use nitrogen_core::providers::openai_compat::http_client;
 use nitrogen_core::providers::{KiloProvider, Provider};
 use nitrogen_core::types::{
-    ChatMessage, ChatRequest, ModelInfo, Role, Sampling, Skill, StreamEvent, Target, ToolCall, Usage,
+    default_agent_roles, AgentMode, ChatMessage, ChatRequest, ModelInfo, Role, Sampling, Skill, StreamEvent, Target, ToolCall,
+    Usage,
 };
 use nitrogen_core::Nitrogen;
 use serde_json::{json, Value};
@@ -35,6 +36,7 @@ enum Step {
 struct ScriptedProvider {
     steps: Mutex<VecDeque<Step>>,
     requests: Mutex<Vec<ChatRequest>>,
+    models: Mutex<Vec<String>>,
     calls: AtomicUsize,
 }
 
@@ -43,12 +45,17 @@ impl ScriptedProvider {
         Arc::new(Self {
             steps: Mutex::new(steps.into()),
             requests: Mutex::new(Vec::new()),
+            models: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         })
     }
 
     fn requests(&self) -> Vec<ChatRequest> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn models(&self) -> Vec<String> {
+        self.models.lock().unwrap().clone()
     }
 }
 
@@ -82,6 +89,7 @@ impl Provider for ScriptedProvider {
         _cancel: CancellationToken,
     ) -> Result<(), CoreError> {
         self.requests.lock().unwrap().push(request.clone());
+        self.models.lock().unwrap().push(model.to_string());
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let step = self.steps.lock().unwrap().pop_front().ok_or_else(|| CoreError::Provider {
             provider: "Scripted Route".into(),
@@ -324,8 +332,12 @@ async fn agent_has_no_round_or_tool_call_cap() {
     assert_eq!(text, "All 33 tool calls ran.");
     assert_eq!(provider.requests().len(), 15);
     let second = &provider.requests()[1];
-    let tool_messages = second.messages.iter().filter(|m| m.role == Role::Tool).count();
-    assert_eq!(tool_messages, 20);
+    let tool_messages: Vec<&ChatMessage> = second.messages.iter().filter(|m| m.role == Role::Tool).collect();
+    assert_eq!(tool_messages.len(), 20);
+    assert!(
+        tool_messages.iter().any(|m| m.content.contains("Self-check: this is the same tool call")),
+        "repeated identical calls must carry a self-check reminder"
+    );
 }
 
 #[tokio::test]
@@ -347,6 +359,317 @@ async fn agent_rejects_a_workspace_inside_app_data() {
         .unwrap_err();
     assert!(err.message.contains("app data"), "unexpected error: {}", err.message);
     assert!(provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn workforce_lead_delegates_to_a_role_and_the_worker_reports_back() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "facts from disk\n").unwrap();
+    let provider = ScriptedProvider::new(vec![
+        Step::Call {
+            name: "delegate_task",
+            args: json!({"role": "researcher", "task": "Read note.txt and report the fact."}),
+        },
+        Step::Call { name: "read_file", args: json!({"path": "note.txt"}) },
+        Step::Final("Worker report: the note says facts from disk. Question for lead model: none."),
+        Step::Final("The researcher reported: facts from disk."),
+    ]);
+    let nitrogen = Nitrogen::with_providers(data.path().to_path_buf(), vec![provider.clone()]).unwrap();
+    let options = AgentOptions {
+        workspace: Some(workspace.path().to_path_buf()),
+        mode: AgentMode::Workforce,
+        roles: default_agent_roles(),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel(64);
+    nitrogen
+        .stream_agent(&cloud_target(), request("Find the fact in note.txt"), options, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect_events(rx).await;
+
+    let tool_names: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Tool { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec!["delegate_task".to_string(), "Researcher: read_file".to_string()],
+        "the lead delegation step must come before the worker steps it caused"
+    );
+
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Delta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "The researcher reported: facts from disk.");
+    let (usage, estimated) = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Done { usage, output_tokens_est, .. } => Some((*usage, *output_tokens_est)),
+            _ => None,
+        })
+        .expect("done event");
+    assert_eq!(usage.and_then(|usage| usage.completion_tokens), Some(10));
+    assert_eq!(estimated, 10);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "lead delegate, worker tool round, worker report, lead answer");
+    assert_eq!(provider.models(), vec!["scripted-model"; 4], "every role must use the selected model");
+
+    let lead_prompt = &requests[0].messages[0].content;
+    assert!(lead_prompt.contains("Workforce mode"));
+    assert!(lead_prompt.contains("`researcher`"));
+    assert!(lead_prompt.contains("Self-awareness and progress"));
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "delegate_task"));
+
+    let worker_prompt = &requests[1].messages[0].content;
+    assert!(worker_prompt.contains("Workforce role: Researcher"));
+    assert!(worker_prompt.contains("same selected cloud model"));
+    assert!(worker_prompt.contains("lead model"));
+    assert!(worker_prompt.contains("ask_lead"));
+    assert!(worker_prompt.contains("You are the Researcher role."));
+    assert!(!requests[1].tools.iter().any(|tool| tool.name == "delegate_task"), "workers must not delegate");
+    assert!(requests[1].tools.iter().any(|tool| tool.name == "ask_lead"));
+    assert!(requests[1].tools.iter().any(|tool| tool.name == "read_file"));
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|message| message.role == Role::User && message.content == "Read note.txt and report the fact."));
+
+    let worker_tool_result = requests[2]
+        .messages
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("worker tool result");
+    assert!(worker_tool_result.content.contains("facts from disk"));
+
+    let lead_after_report = requests[3]
+        .messages
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("lead receives worker report as a tool result");
+    assert!(lead_after_report.content.contains("Report from role Researcher (researcher):"));
+    assert!(lead_after_report.content.contains("Worker report: the note says facts from disk."));
+}
+
+#[tokio::test]
+async fn workforce_workers_can_ask_the_lead_model_and_multiple_delegations_run() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "facts from disk\n").unwrap();
+    let provider = ScriptedProvider::new(vec![
+        Step::Calls(vec![
+            ("delegate_task", json!({"role": "researcher", "task": "Find the note fact."})),
+            ("delegate_task", json!({"role": "reviewer", "task": "Review the plan."})),
+        ]),
+        Step::Call { name: "ask_lead", args: json!({"question": "Which file should I read?"}) },
+        Step::Final("Read note.txt."),
+        Step::Call { name: "read_file", args: json!({"path": "note.txt"}) },
+        Step::Final("Researcher report: facts from disk."),
+        Step::Final("Reviewer report: no issues."),
+        Step::Final("Combined: facts from disk, no issues."),
+    ]);
+    let nitrogen = Nitrogen::with_providers(data.path().to_path_buf(), vec![provider.clone()]).unwrap();
+    let options = AgentOptions {
+        workspace: Some(workspace.path().to_path_buf()),
+        mode: AgentMode::Workforce,
+        roles: default_agent_roles(),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel(64);
+    nitrogen
+        .stream_agent(&Target::Auto, request("Find the fact and review the plan"), options, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect_events(rx).await;
+
+    let tool_names: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Tool { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "delegate_task".to_string(),
+            "Researcher: ask_lead".to_string(),
+            "Researcher: read_file".to_string(),
+            "delegate_task".to_string(),
+        ]
+    );
+    let ask_event = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Tool { name, ok, output, .. } if name == "Researcher: ask_lead" => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .expect("worker ask_lead step");
+    assert!(ask_event.0);
+    assert!(ask_event.1.contains("Lead model answered"));
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 7, "lead, worker ask, lead answer, worker read, worker report, reviewer report, lead answer");
+    assert_eq!(provider.models(), vec!["scripted-model"; 7], "Auto route and every role must use one model");
+
+    let ask_request = &requests[2];
+    assert!(ask_request.tools.is_empty(), "ask_lead must not give the lead model tools");
+    assert!(ask_request.messages[0].content.contains("lead model in Nitrogen Workforce mode"));
+    assert!(ask_request.messages[0].content.contains("Researcher"));
+    assert!(ask_request.messages[0].content.contains("Find the note fact."));
+    assert!(ask_request.messages.iter().any(|message| message.role == Role::User && message.content == "Which file should I read?"));
+
+    let worker_after_answer = requests[3]
+        .messages
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("worker receives the lead model answer");
+    assert!(worker_after_answer.content.contains("Lead model answer:\nRead note.txt."));
+
+    let reviewer_request = &requests[5];
+    assert!(reviewer_request.messages[0].content.contains("Workforce role: Reviewer"));
+    assert!(!reviewer_request.tools.iter().any(|tool| tool.name == "delegate_task"));
+    assert!(reviewer_request.tools.iter().any(|tool| tool.name == "ask_lead"));
+
+    let lead_final_messages: Vec<&ChatMessage> = requests[6]
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .collect();
+    assert_eq!(lead_final_messages.len(), 2);
+    assert!(lead_final_messages.iter().any(|message| message.content.contains("Researcher report: facts from disk.")));
+    assert!(lead_final_messages.iter().any(|message| message.content.contains("Reviewer report: no issues.")));
+}
+
+#[tokio::test]
+async fn workforce_worker_permissions_and_invalid_delegations_are_enforced() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let app_data = workspace.path().join("app-data");
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::fs::write(app_data.join("secret.txt"), "secret").unwrap();
+    let app_data_root = std::fs::canonicalize(&app_data).unwrap();
+    let provider = ScriptedProvider::new(vec![
+        Step::Calls(vec![
+            ("delegate_task", json!({"role": "ghost", "task": "x"})),
+            ("delegate_task", json!({"role": "builder", "task": "   "})),
+            ("delegate_task", json!({"role": "builder", "task": "Write new.txt and read outside."})),
+        ]),
+        Step::Calls(vec![
+            ("write_file", json!({"path": "new.txt", "content": "nope"})),
+            ("read_file", json!({"path": "../outside.txt"})),
+            ("read_file", json!({"path": "app-data/secret.txt"})),
+        ]),
+        Step::Final("Builder report: writing is disabled and both reads were refused."),
+        Step::Final("I could not write the file or read blocked paths."),
+    ]);
+    let nitrogen = Nitrogen::with_providers(data.path().to_path_buf(), vec![provider.clone()]).unwrap();
+    let options = AgentOptions {
+        workspace: Some(workspace.path().to_path_buf()),
+        denied_root: Some(app_data_root),
+        mode: AgentMode::Workforce,
+        roles: default_agent_roles(),
+        allow_writes: false,
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel(128);
+    nitrogen
+        .stream_agent(&cloud_target(), request("Try restricted actions"), options, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect_events(rx).await;
+
+    let tool_events: Vec<(String, bool, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Tool { name, ok, output, .. } => Some((name.clone(), *ok, output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_events.len(), 6, "three delegate calls and three worker tool calls");
+    assert_eq!(tool_events[0].0, "delegate_task");
+    assert!(!tool_events[0].1);
+    assert!(tool_events[0].2.contains("Unknown workforce role"));
+    assert_eq!(tool_events[1].0, "delegate_task");
+    assert!(!tool_events[1].1);
+    assert!(tool_events[1].2.contains("non-empty task"));
+    assert_eq!(tool_events[2].0, "delegate_task");
+    assert!(tool_events[2].1);
+    assert_eq!(tool_events[3].0, "Builder: write_file");
+    assert!(!tool_events[3].1);
+    assert!(tool_events[3].2.to_lowercase().contains("disabled"));
+    assert_eq!(tool_events[4].0, "Builder: read_file");
+    assert!(!tool_events[4].1);
+    assert_eq!(tool_events[5].0, "Builder: read_file");
+    assert!(!tool_events[5].1);
+    assert!(tool_events[5].2.contains("app data"));
+    assert!(!workspace.path().join("new.txt").exists(), "worker must not write when Allow file writes is off");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    let builder_tools: Vec<&str> = requests[1].tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(!builder_tools.contains(&"write_file"));
+    assert!(!builder_tools.contains(&"delegate_task"));
+    assert!(builder_tools.contains(&"ask_lead"));
+    let worker_tool_results: Vec<&ChatMessage> = requests[2]
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .collect();
+    assert_eq!(worker_tool_results.len(), 3);
+    assert!(worker_tool_results.iter().any(|message| message.content.to_lowercase().contains("disabled")));
+    assert!(worker_tool_results.iter().any(|message| message.content.contains("Path cannot leave the workspace")));
+    assert!(worker_tool_results.iter().any(|message| message.content.contains("app data")));
+    let lead_tool_results: Vec<&ChatMessage> = requests[3]
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .collect();
+    assert_eq!(lead_tool_results.len(), 3);
+    assert!(lead_tool_results.iter().any(|message| message.content.contains("Unknown workforce role")));
+    assert!(lead_tool_results.iter().any(|message| message.content.contains("Report from role Builder (builder):")));
+}
+
+#[tokio::test]
+async fn workforce_worker_failure_emits_a_failed_delegation_step() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = ScriptedProvider::new(vec![Step::Call {
+        name: "delegate_task",
+        args: json!({"role": "researcher", "task": "Find the fact."}),
+    }]);
+    let nitrogen = Nitrogen::with_providers(data.path().to_path_buf(), vec![provider.clone()]).unwrap();
+    let options = AgentOptions {
+        workspace: Some(workspace.path().to_path_buf()),
+        mode: AgentMode::Workforce,
+        roles: default_agent_roles(),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel(64);
+    let err = nitrogen
+        .stream_agent(&cloud_target(), request("Find the fact"), options, tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("script ended"), "unexpected error: {}", err.message);
+    let events = collect_events(rx).await;
+    let failed_step = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Tool { name, ok, output, .. } if name == "delegate_task" => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .expect("failed delegate step must be recorded");
+    assert!(!failed_step.0);
+    assert!(failed_step.1.contains("Researcher failed"));
 }
 
 async fn mock_agent_chat(State(bodies): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {

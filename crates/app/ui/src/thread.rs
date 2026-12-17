@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nitrogen_types::{ChatError, ChatMessage, Role, Target};
+use nitrogen_types::{AgentMode, ChatError, ChatMessage, Role, Target};
 use wasm_bindgen::JsCast;
 
 use crate::bridge;
@@ -106,7 +106,7 @@ fn TopBar() -> impl IntoView {
                 <button
                     class=move || if ctx.settings.get().agent_enabled { "top-icon-btn agent-on" } else { "top-icon-btn" }
                     disabled=move || ctx.streaming.get()
-                    title=move || if ctx.streaming.get() { "Stop the reply before changing agent settings." } else { "Agent settings: cloud model, workspace tools, file writes" }
+                    title=move || if ctx.streaming.get() { "Stop the reply before changing agent settings." } else { "Agent settings: cloud model, workspace tools, file writes, Individual or Workforce mode" }
                     aria-label="Agent settings"
                     on:click=move |_| ctx.modal.set(Modal::Agent)
                 >
@@ -628,7 +628,9 @@ fn Composer() -> impl IntoView {
                     <span class="composer-hint-right">
                         {move || {
                             let settings = ctx.settings.get();
-                            if settings.agent_enabled {
+                            if settings.agent_enabled && settings.agent_mode == AgentMode::Workforce {
+                                "workforce · same model + role subagents".to_string()
+                            } else if settings.agent_enabled {
                                 "agent · cloud model + local tools".to_string()
                             } else if settings.target.is_local() {
                                 format!("runs in-process on {}", ctx.device_name.get())
@@ -648,6 +650,9 @@ fn composer_placeholder(ctx: AppCtx) -> String {
         return "Reply is streaming. Draft the next message here…".to_string();
     }
     let settings = ctx.settings.get_untracked();
+    if settings.agent_enabled && settings.agent_mode == AgentMode::Workforce {
+        return "Ask the workforce to research, build or review…".to_string();
+    }
     if settings.agent_enabled {
         return "Ask the agent to read, edit or use integrations…".to_string();
     }

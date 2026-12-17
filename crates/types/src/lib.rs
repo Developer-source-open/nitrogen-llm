@@ -361,6 +361,120 @@ pub enum ThemePref {
     Dark,
 }
 
+/// Individual uses one agent. Workforce lets the same selected cloud model act as a lead
+/// and delegate tasks to role subagents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    Individual,
+    Workforce,
+}
+
+/// One Workforce role. Roles only change the model's instructions; every role uses the
+/// same selected model and the same tool permissions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentRole {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn clean_role_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c == '\n' || *c == '\r' || *c == '\t' || !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_role_instructions(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn clean_role_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn unique_role_id(existing: &[AgentRole], base: &str) -> String {
+    let base = if base.is_empty() { "custom-role".to_string() } else { base.to_string() };
+    let mut id = base.clone();
+    let mut suffix = 2;
+    while existing.iter().any(|role| role.id.eq_ignore_ascii_case(&id)) {
+        id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
+/// Build a validated custom role from user input. Names and descriptions are single-line
+/// text because they appear in the lead prompt and tool schema; instructions may span lines.
+pub fn build_custom_role(existing: &[AgentRole], name: &str, description: &str, instructions: &str) -> Result<AgentRole, String> {
+    let name = clean_role_line(name);
+    let description = clean_role_line(description);
+    let instructions = clean_role_instructions(instructions);
+    if name.is_empty() || instructions.is_empty() {
+        return Err("A role needs a name and instructions.".to_string());
+    }
+    if existing.iter().any(|role| role.name.eq_ignore_ascii_case(&name)) {
+        return Err(format!("A role named “{name}” already exists. Choose another name."));
+    }
+    let slug = clean_role_id(&name);
+    let base = if slug.is_empty() { "custom-role".to_string() } else { format!("custom-{slug}") };
+    let id = unique_role_id(existing, &base);
+    Ok(AgentRole { id, name, description, instructions, builtin: false })
+}
+
+/// Starter roles available in Workforce mode. Built-in roles cannot be deleted.
+pub fn default_agent_roles() -> Vec<AgentRole> {
+    vec![
+        AgentRole {
+            id: "researcher".into(),
+            name: "Researcher".into(),
+            description: "Finds facts in the workspace and connected apps and reports evidence.".into(),
+            instructions: "You are the Researcher role. Inspect the workspace files and enabled integrations to gather the facts the task needs. Read relevant files fully before you conclude. Do not edit files unless the task explicitly asks you to. Return a clear report with findings, exact file paths or tool results that support them, uncertainties, and open questions for the lead model.".into(),
+            builtin: true,
+        },
+        AgentRole {
+            id: "builder".into(),
+            name: "Builder".into(),
+            description: "Changes code, documents or workspace files and checks the result.".into(),
+            instructions: "You are the Builder role. Carry out the assigned change inside the workspace. Read before you edit, make focused changes, and check the result with the tools you have. Respect file-write and external-action settings. Return what you changed, which files you touched, what you checked, and anything left undone. State any question for the lead model clearly.".into(),
+            builtin: true,
+        },
+        AgentRole {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            description: "Checks work for bugs, security problems and missing requirements.".into(),
+            instructions: "You are the Reviewer role. Inspect the assigned work and the surrounding files. Look for correctness, security, data-loss and requirement gaps first. Do not change files unless the task explicitly asks for fixes. Report each finding with its location, risk and a concrete fix. Say what you checked and what you could not check, and list any question for the lead model.".into(),
+            builtin: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -372,6 +486,10 @@ pub struct Settings {
     pub last_chat_id: Option<String>,
     /// Agent mode runs a cloud model with local workspace tools, skills and Composio integrations.
     pub agent_enabled: bool,
+    /// Individual uses one agent; Workforce lets the same cloud model use role subagents.
+    pub agent_mode: AgentMode,
+    /// Built-in and custom roles available to the lead agent in Workforce mode.
+    pub workforce_roles: Vec<AgentRole>,
     pub agent_workspace: Option<String>,
     /// File writes are off until the user explicitly enables them; reads stay inside the workspace.
     pub agent_allow_writes: bool,
@@ -392,6 +510,8 @@ impl Default for Settings {
             endpoint_port: 11435,
             last_chat_id: None,
             agent_enabled: false,
+            agent_mode: AgentMode::Individual,
+            workforce_roles: default_agent_roles(),
             agent_workspace: None,
             agent_allow_writes: false,
             agent_allow_external_actions: false,
@@ -429,6 +549,41 @@ impl Settings {
         };
         next.enabled_skills = clean_list(next.enabled_skills);
         next.composio_toolkits = clean_list(next.composio_toolkits);
+        // Built-in roles always stay available; keep clean, valid custom roles after them.
+        let mut roles = default_agent_roles();
+        let builtin_ids: Vec<String> = roles.iter().map(|role| role.id.to_lowercase()).collect();
+        for role in next.workforce_roles.iter() {
+            if role.builtin {
+                continue;
+            }
+            let name = clean_role_line(&role.name);
+            let instructions = clean_role_instructions(&role.instructions);
+            if name.is_empty() || instructions.is_empty() {
+                continue;
+            }
+            if roles.iter().any(|existing| existing.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            let raw_id = clean_role_id(&role.id);
+            if builtin_ids.iter().any(|id| id == &raw_id) {
+                continue;
+            }
+            let base = if raw_id.is_empty() {
+                let slug = clean_role_id(&name);
+                if slug.is_empty() { "custom-role".to_string() } else { format!("custom-{slug}") }
+            } else {
+                raw_id
+            };
+            let id = unique_role_id(&roles, &base);
+            roles.push(AgentRole {
+                id,
+                name,
+                description: clean_role_line(&role.description),
+                instructions,
+                builtin: false,
+            });
+        }
+        next.workforce_roles = roles;
         next
     }
 }
@@ -480,5 +635,68 @@ impl Chat {
             updated_at: now,
             messages: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_sanitizer_keeps_builtin_roles_and_valid_custom_roles() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.agent_mode, AgentMode::Individual);
+        assert_eq!(settings.workforce_roles.len(), 3);
+        settings.agent_mode = AgentMode::Workforce;
+        settings.workforce_roles = vec![
+            AgentRole {
+                id: "custom-auditor".into(),
+                name: "  Auditor  ".into(),
+                description: "  Checks access rules.  ".into(),
+                instructions: "  Verify every permission boundary.  ".into(),
+                builtin: false,
+            },
+            AgentRole {
+                id: "researcher".into(),
+                name: "Fake builtin".into(),
+                description: String::new(),
+                instructions: "Override attempt".into(),
+                builtin: false,
+            },
+            AgentRole {
+                id: "custom-empty".into(),
+                name: "Empty".into(),
+                description: String::new(),
+                instructions: "   ".into(),
+                builtin: false,
+            },
+        ];
+        let clean = settings.sanitized();
+        assert_eq!(clean.agent_mode, AgentMode::Workforce);
+        assert_eq!(clean.workforce_roles.len(), 4);
+        assert_eq!(clean.workforce_roles[0].id, "researcher");
+        assert_eq!(clean.workforce_roles[0].name, "Researcher");
+        assert_eq!(clean.workforce_roles[3].id, "custom-auditor");
+        assert_eq!(clean.workforce_roles[3].name, "Auditor");
+        assert_eq!(clean.workforce_roles[3].description, "Checks access rules.");
+        assert_eq!(clean.workforce_roles[3].instructions, "Verify every permission boundary.");
+    }
+
+    #[test]
+    fn custom_role_builder_cleans_control_characters_and_keeps_unique_ids() {
+        let existing = default_agent_roles();
+        let role = build_custom_role(&existing, "  Security\nAuditor  ", "Checks\taccess\u{0007} rules", "Line one\r\nLine two\u{0007}").unwrap();
+        assert_eq!(role.id, "custom-security-auditor");
+        assert_eq!(role.name, "Security Auditor");
+        assert_eq!(role.description, "Checks access rules");
+        assert_eq!(role.instructions, "Line one\nLine two");
+        assert!(build_custom_role(&existing, "researcher", "", "Check things").is_err());
+        assert!(build_custom_role(&existing, "Empty", "", "   ").is_err());
+        let mut with_custom = existing;
+        with_custom.push(role);
+        let second = build_custom_role(&with_custom, "Security Auditor 2", "", "Check again").unwrap();
+        assert_eq!(second.id, "custom-security-auditor-2");
+        let duplicate_name = build_custom_role(&with_custom, "security auditor", "", "Check again").unwrap_err();
+        assert!(duplicate_name.contains("already exists"));
     }
 }

@@ -65,6 +65,7 @@ pub enum Modal {
     Import,
     Settings,
     Agent,
+    Workforce,
     Skills,
     Integrations,
 }

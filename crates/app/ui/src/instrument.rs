@@ -66,7 +66,16 @@ pub fn Instrument() -> impl IntoView {
                 </p>
                 <div class="inst-kv">
                     <span>"Agent"</span>
-                    <span>{move || if ctx.settings.get().agent_enabled { "on · cloud model + local tools" } else { "off · plain chat" }}</span>
+                    <span>{move || {
+                        let settings = ctx.settings.get();
+                        if settings.agent_enabled && settings.agent_mode == nitrogen_types::AgentMode::Workforce {
+                            format!("on · workforce · {} roles · same model", settings.workforce_roles.len())
+                        } else if settings.agent_enabled {
+                            "on · individual · cloud model + local tools".to_string()
+                        } else {
+                            "off · plain chat".to_string()
+                        }
+                    }}</span>
                 </div>
                 <div class="inst-kv">
                     <span>"Local engine"</span>

@@ -9,12 +9,15 @@ use crate::composio::{tool_is_read_only, ComposioClient};
 use crate::error::{CoreError, FailureKind};
 use crate::providers::Provider;
 use crate::types::{
-    ChatError, ChatMessage, ChatRequest, Role, RouteFailure, Skill, StreamEvent, Target, ToolCall, ToolSpec,
-    Usage,
+    AgentMode, AgentRole, ChatError, ChatMessage, ChatRequest, Role, RouteFailure, Skill, StreamEvent, Target, ToolCall,
+    ToolSpec, Usage,
 };
 
 pub struct AgentOptions {
     pub workspace: Option<PathBuf>,
+    /// Individual uses one agent; Workforce lets the same model use role subagents.
+    pub mode: AgentMode,
+    pub roles: Vec<AgentRole>,
     pub allow_writes: bool,
     /// When false, Composio tools that may change external data are refused.
     pub allow_external_actions: bool,
@@ -29,6 +32,8 @@ impl Default for AgentOptions {
     fn default() -> Self {
         Self {
             workspace: None,
+            mode: AgentMode::Individual,
+            roles: Vec::new(),
             allow_writes: false,
             allow_external_actions: false,
             denied_root: None,
@@ -391,17 +396,18 @@ async fn execute_tool(
 
 // ---------------------------------------------------------------- system prompt and specs
 
-fn build_system_prompt(options: &AgentOptions, has_workspace: bool) -> String {
-    let mut prompt = String::from(
-        "You are Nitrogen Agent, an AI agent inside the Nitrogen app.\n\
+fn base_system_prompt(options: &AgentOptions, has_workspace: bool, identity: &str) -> String {
+    let mut prompt = format!(
+        "{identity}\n\
          The language model runs on a cloud provider. Tools run either on the user's computer inside the configured workspace folder, or through the user's own connected Composio integrations.\n\n\
          How to work:\n\
          - Use tools when they help answer or act. Never invent file contents, search results or integration results. If a tool returns an error, explain it plainly or try a safe alternative.\n\
+         - Self-awareness and progress: You are aware of your own loop and progress. Before each tool call, know what result you expect. After each result, check whether it answered the question, what is done and what remains. Do not repeat the same call with the same arguments unless something changed. If a tool fails twice, change your approach or explain the blocker. You decide when to stop; there is no fixed round limit. Stop calling tools and answer when you have enough. If you cannot make progress, stop and explain why.\n\
          - Workspace tools only reach files inside the workspace, using relative paths. Never try to escape the workspace. Nitrogen's own app data folder is always blocked.\n\
          - File writes only work when the user enabled them in Agent settings. If writing is needed and disabled, say what you would change and ask the user to enable it.\n\
          - For integrations: call composio_search_tools first, then composio_execute_tool with the matching slug and arguments from the returned schema. Only tools from toolkits the user enabled are available. By default only read-only tools are allowed; tools that change external data need the user to enable Allow external actions in Agent settings. Before sending, deleting or changing something external, state what you will do unless the user already asked for that action.\n\
          - Do not claim an action happened unless the tool result confirms it.\n\
-         - Finish with a direct answer in the user's language, and state what you checked or changed.\n",
+         - Finish with a direct answer in the user's language, and state what you checked or changed.\n"
     );
     if !has_workspace {
         prompt.push_str("\nNo workspace folder is configured, so local file tools are not available.\n");
@@ -430,13 +436,116 @@ fn build_system_prompt(options: &AgentOptions, has_workspace: bool) -> String {
     prompt
 }
 
-fn available_tools(workspace: bool, options: &AgentOptions) -> Vec<ToolSpec> {
+fn workforce_lead_section(roles: &[AgentRole]) -> String {
+    let mut section = String::from(
+        "\n## Workforce mode\n\nYou are the lead agent. Every role uses the same selected cloud model as you. You can delegate focused tasks to role subagents with the delegate_task tool.\n",
+    );
+    if roles.is_empty() {
+        section.push_str("No workforce roles are configured, so you have no subagents.\n");
+        return section;
+    }
+    section.push_str("\nAvailable roles:\n");
+    for role in roles {
+        section.push_str(&format!(
+            "- `{}` — {}: {}\n",
+            role.id,
+            role.name,
+            if role.description.trim().is_empty() { "No description" } else { role.description.trim() }
+        ));
+    }
+    section.push_str(
+        "\nHow to delegate:\n\
+         - Delegate when a role's focus helps: research, building, reviewing, or a custom role. Do not delegate trivial steps you can answer directly.\n\
+         - Each subagent starts fresh and sees only the task you give it, not this chat. Put the goal, relevant files or facts, constraints, and what to report in the task.\n\
+         - Subagents report back to you, the lead model, through the delegate_task tool result. Subagents cannot talk to the user and cannot delegate to other roles. If a subagent asks you a question in its report, answer it by delegating again with the missing decision or by doing that step yourself.\n\
+         - You stay responsible for the final answer. Check important reports against the actual work when you can, then answer the user.\n",
+    );
+    section
+}
+
+fn build_system_prompt(options: &AgentOptions, has_workspace: bool) -> String {
+    let mut prompt = base_system_prompt(options, has_workspace, "You are Nitrogen Agent, an AI agent inside the Nitrogen app.");
+    if options.mode == AgentMode::Workforce {
+        prompt.push_str(&workforce_lead_section(&options.roles));
+    }
+    prompt
+}
+
+fn build_worker_prompt(options: &AgentOptions, has_workspace: bool, role: &AgentRole) -> String {
+    let mut prompt = base_system_prompt(
+        options,
+        has_workspace,
+        "You are a Nitrogen Agent worker, a subagent inside the Nitrogen app's Workforce mode.",
+    );
+    prompt.push_str(&format!(
+        "\n## Workforce role: {}\n\nYou are a Workforce subagent. Every role uses the same selected cloud model. You report to the lead model, which assigned your task and reads your final reply. Do not address the user directly.\n\nRole focus: {}\n\nRole instructions:\n{}\n\nHow to work with the lead model:\n- Complete the assigned task with your own tools. You cannot delegate to other roles.\n- You can call ask_lead to ask the lead model a question or request a decision during the task. Every role uses the same selected cloud model, and ask_lead returns the lead model's answer to you. Use it when you are blocked or need a decision, not for routine narration.\n- If you need something at the end, include a clear question for the lead model in your final report.\n- End with a concise report for the lead model: what you found or changed, evidence (paths and tool results), what you checked, and any blockers or questions.\n",
+        role.name,
+        if role.description.trim().is_empty() { "Follow the role instructions." } else { role.description.trim() },
+        role.instructions.trim()
+    ));
+    prompt
+}
+
+fn delegate_tool(roles: &[AgentRole]) -> ToolSpec {
+    let mut description = String::from(
+        "Delegate a focused task to a Workforce role subagent. Every role uses the same selected cloud model. The subagent starts fresh, can use the workspace and integration tools allowed in Agent settings, cannot delegate to other roles, and reports its result back to you (the lead model). Roles:\n",
+    );
+    for role in roles {
+        description.push_str(&format!(
+            "- {} ({}): {}\n",
+            role.id,
+            role.name,
+            if role.description.trim().is_empty() { "No description" } else { role.description.trim() }
+        ));
+    }
+    let role_ids: Vec<String> = roles.iter().map(|role| role.id.clone()).collect();
+    ToolSpec {
+        name: "delegate_task".into(),
+        description,
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "role": {
+                    "type": "string",
+                    "description": "Role id from the available roles list.",
+                    "enum": role_ids
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Complete task for the subagent. Include the goal, relevant context, constraints and what to report back."
+                }
+            },
+            "required": ["role", "task"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn ask_lead_tool() -> ToolSpec {
+    ToolSpec {
+        name: "ask_lead".into(),
+        description: "Ask the lead model a question or request a decision during your task. Every role uses the same selected cloud model; ask_lead sends one question to the lead model without tools and returns its answer to you. Use it when a missing decision or context blocks you. Do not use it for routine narration.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "question": { "type": "string", "description": "Clear, specific question for the lead model, with the context it needs to answer." }
+            },
+            "required": ["question"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn available_tools(workspace: bool, options: &AgentOptions, allow_delegate: bool) -> Vec<ToolSpec> {
     let mut tools = Vec::new();
     if workspace {
         tools.extend(local_tools().into_iter().filter(|tool| tool.name != "write_file" || options.allow_writes));
     }
     if options.composio.is_some() && !options.composio_toolkits.is_empty() {
         tools.extend(composio_tools());
+    }
+    if allow_delegate && options.mode == AgentMode::Workforce && !options.roles.is_empty() {
+        tools.push(delegate_tool(&options.roles));
     }
     tools
 }
@@ -585,7 +694,8 @@ pub async fn run_agent(
         }
     }
 
-    let tools = available_tools(workspace.is_some(), &options);
+    let lead_delegate = options.mode == AgentMode::Workforce && !options.roles.is_empty();
+    let tools = available_tools(workspace.is_some(), &options, lead_delegate);
     let system_prompt = build_system_prompt(&options, workspace.is_some());
     let mut messages = Vec::with_capacity(request.messages.len() + 8);
     messages.push(ChatMessage::new(Role::System, system_prompt));
@@ -610,6 +720,7 @@ pub async fn run_agent(
         Target::Local { .. } => unreachable!(),
     };
     let mut meta_sent = false;
+    let mut last_tool: Option<(String, String)> = None;
     let mut totals = UsageTotals::default();
     let ctx = ToolContext {
         workspace: workspace.as_deref(),
@@ -741,18 +852,46 @@ pub async fn run_agent(
                     },
                 )
                 .await?;
-                let (ok, body, summary) = execute_tool(&call.name, &call.arguments, &ctx, &cancel).await;
-                let _ = emit(
-                    &tx,
-                    &cancel,
-                    StreamEvent::Tool {
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                        output: summary,
-                        ok,
-                    },
-                )
-                .await?;
+                let repeated = last_tool
+                    .as_ref()
+                    .map(|(name, arguments)| name == &call.name && arguments == &call.arguments)
+                    .unwrap_or(false);
+                last_tool = Some((call.name.clone(), call.arguments.clone()));
+                let is_delegate = call.name == "delegate_task" && lead_delegate;
+                let (ok, body, summary) = if is_delegate {
+                    let (provider_index, model) = route
+                        .clone()
+                        .expect("the agent route is selected before a delegated tool can run");
+                    delegate_task(
+                        &providers[provider_index],
+                        &model,
+                        call,
+                        &options,
+                        workspace.as_deref(),
+                        denied_root.as_deref(),
+                        &sampling,
+                        &tx,
+                        &cancel,
+                        &mut totals,
+                    )
+                    .await?
+                } else {
+                    execute_tool(&call.name, &call.arguments, &ctx, &cancel).await
+                };
+                if !is_delegate {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        StreamEvent::Tool {
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            output: summary,
+                            ok,
+                        },
+                    )
+                    .await?;
+                }
+                let body = self_check_note(body, repeated);
                 messages.push(ChatMessage::tool_result(call.id.clone(), body));
             }
             continue;
@@ -777,6 +916,288 @@ pub async fn run_agent(
         )
         .await?;
         return Ok(());
+    }
+}
+
+fn parse_tool_args(arguments: &str) -> Result<Value, String> {
+    if arguments.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(value) if value.is_object() => Ok(value),
+        Ok(_) => Err("tool arguments must be a JSON object.".into()),
+        Err(err) => Err(format!("tool arguments were not valid JSON: {err}")),
+    }
+}
+
+fn find_role<'a>(roles: &'a [AgentRole], raw: &str) -> Option<&'a AgentRole> {
+    let wanted = raw.trim();
+    roles
+        .iter()
+        .find(|role| role.id.eq_ignore_ascii_case(wanted) || role.name.eq_ignore_ascii_case(wanted))
+}
+
+fn self_check_note(body: String, repeated: bool) -> String {
+    if repeated {
+        format!(
+            "{body}\n\nSelf-check: this is the same tool call with the same arguments as the previous step. If it did not add new information, change your approach or answer with what you already have."
+        )
+    } else {
+        body
+    }
+}
+
+async fn call_checked(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    request: ChatRequest,
+    cancel: &CancellationToken,
+) -> Result<ModelTurn, ChatError> {
+    match call_provider(provider.clone(), model, request, cancel.clone()).await {
+        Ok(turn) => Ok(turn),
+        Err(err) if cancel.is_cancelled() || matches!(err, CoreError::Cancelled) => {
+            Err(cancelled_error(vec![err.failure(provider.id(), provider.name(), Some(model))]))
+        }
+        Err(err) => {
+            let failure = provider_failure(err, provider.as_ref(), model);
+            Err(ChatError {
+                kind: failure.kind,
+                message: failure.message.clone(),
+                attempts: vec![failure],
+                can_run_local: false,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_lead(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    role: &AgentRole,
+    task: &str,
+    call: &ToolCall,
+    sampling: &crate::types::Sampling,
+    tx: &mpsc::Sender<StreamEvent>,
+    cancel: &CancellationToken,
+    totals: &mut UsageTotals,
+) -> Result<(bool, String, String), ChatError> {
+    let args = match parse_tool_args(&call.arguments) {
+        Ok(value) => value,
+        Err(message) => return Ok((false, format!("Error: {message}"), message)),
+    };
+    let question = args.get("question").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if question.is_empty() {
+        let message = "ask_lead needs a non-empty question for the lead model.".to_string();
+        return Ok((false, format!("Error: {message}"), message));
+    }
+    emit(
+        tx,
+        cancel,
+        StreamEvent::Status {
+            stage: "tool".into(),
+            message: format!("{} asks the lead model", role.name),
+            progress: None,
+        },
+    )
+    .await?;
+    let system = format!(
+        "You are the lead model in Nitrogen Workforce mode. A subagent in the {} role ({}) is working on this task:\n{task}\n\nAnswer the subagent's question directly and briefly. You have no tools in this reply; if you need a tool result, say what the subagent should check. Every role uses the same selected cloud model. Do not address the user.",
+        role.name, role.id
+    );
+    let request = ChatRequest {
+        messages: vec![ChatMessage::new(Role::System, system), ChatMessage::new(Role::User, question)],
+        sampling: sampling.clone(),
+        tools: Vec::new(),
+    };
+    let turn = call_checked(provider, model, request, cancel).await?;
+    totals.add(&turn);
+    let answer = turn.text;
+    let summary = format!("Lead model answered ({} characters).", answer.chars().count());
+    let body = if answer.trim().is_empty() {
+        "The lead model returned an empty answer. Continue with the information you have or report the blocker.".to_string()
+    } else {
+        format!("Lead model answer:\n{answer}")
+    };
+    Ok((true, body, summary))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delegate_task(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    call: &ToolCall,
+    options: &AgentOptions,
+    workspace: Option<&Path>,
+    denied_root: Option<&Path>,
+    sampling: &crate::types::Sampling,
+    tx: &mpsc::Sender<StreamEvent>,
+    cancel: &CancellationToken,
+    totals: &mut UsageTotals,
+) -> Result<(bool, String, String), ChatError> {
+    let tool_event = |ok: bool, output: String| StreamEvent::Tool {
+        name: "delegate_task".to_string(),
+        arguments: call.arguments.clone(),
+        output,
+        ok,
+    };
+    let args = match parse_tool_args(&call.arguments) {
+        Ok(value) => value,
+        Err(message) => {
+            emit(tx, cancel, tool_event(false, message.clone())).await?;
+            return Ok((false, format!("Error: {message}"), message));
+        }
+    };
+    let role_raw = args.get("role").and_then(Value::as_str).unwrap_or("");
+    let task = args.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let Some(role) = find_role(&options.roles, role_raw) else {
+        let available = options
+            .roles
+            .iter()
+            .map(|role| format!("{} ({})", role.id, role.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = format!("Unknown workforce role “{}”. Available roles: {available}.", role_raw.trim());
+        emit(tx, cancel, tool_event(false, message.clone())).await?;
+        return Ok((false, format!("Error: {message}"), message));
+    };
+    if task.is_empty() {
+        let message = "delegate_task needs a non-empty task for the role.".to_string();
+        emit(tx, cancel, tool_event(false, message.clone())).await?;
+        return Ok((false, format!("Error: {message}"), message));
+    }
+    emit(
+        tx,
+        cancel,
+        StreamEvent::Status {
+            stage: "tool".into(),
+            message: format!("Delegating to {} ({})", role.name, role.id),
+            progress: None,
+        },
+    )
+    .await?;
+    let mut worker_events: Vec<StreamEvent> = Vec::new();
+    let result = run_worker(
+        provider,
+        model,
+        role,
+        &task,
+        options,
+        workspace,
+        denied_root,
+        sampling,
+        tx,
+        cancel,
+        &mut worker_events,
+        totals,
+    )
+    .await;
+    match result {
+        Ok(report) => {
+            let summary = format!("{} returned a report ({} characters).", role.name, report.chars().count());
+            emit(tx, cancel, tool_event(true, summary.clone())).await?;
+            for event in worker_events {
+                emit(tx, cancel, event).await?;
+            }
+            let body = if report.trim().is_empty() {
+                format!("Role {} finished without a report. Ask it again or do the work yourself.", role.name)
+            } else {
+                format!("Report from role {} ({}):\n{report}", role.name, role.id)
+            };
+            Ok((true, body, summary))
+        }
+        Err(err) => {
+            if err.kind == FailureKind::Cancelled {
+                return Err(err);
+            }
+            let summary = format!("{} failed: {}", role.name, err.message);
+            let _ = emit(tx, cancel, tool_event(false, summary.clone())).await;
+            for event in worker_events {
+                let _ = emit(tx, cancel, event).await;
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    role: &AgentRole,
+    task: &str,
+    options: &AgentOptions,
+    workspace: Option<&Path>,
+    denied_root: Option<&Path>,
+    sampling: &crate::types::Sampling,
+    tx: &mpsc::Sender<StreamEvent>,
+    cancel: &CancellationToken,
+    pending_events: &mut Vec<StreamEvent>,
+    totals: &mut UsageTotals,
+) -> Result<String, ChatError> {
+    let mut worker_tools = available_tools(workspace.is_some(), options, false);
+    worker_tools.push(ask_lead_tool());
+    let ctx = ToolContext {
+        workspace,
+        allow_writes: options.allow_writes,
+        denied_root,
+        options,
+    };
+    let mut messages = vec![
+        ChatMessage::new(Role::System, build_worker_prompt(options, workspace.is_some(), role)),
+        ChatMessage::new(Role::User, task.to_string()),
+    ];
+    let mut last_tool: Option<(String, String)> = None;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_error(Vec::new()));
+        }
+        let round_request = ChatRequest {
+            messages: messages.clone(),
+            sampling: sampling.clone(),
+            tools: worker_tools.clone(),
+        };
+        let turn = call_checked(provider, model, round_request, cancel).await?;
+        totals.add(&turn);
+        let calls = turn.calls;
+        if !calls.is_empty() {
+            messages.push(ChatMessage::with_tool_calls(turn.text.clone(), calls.clone()));
+            for call in &calls {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_error(Vec::new()));
+                }
+                let repeated = last_tool
+                    .as_ref()
+                    .map(|(name, arguments)| name == &call.name && arguments == &call.arguments)
+                    .unwrap_or(false);
+                last_tool = Some((call.name.clone(), call.arguments.clone()));
+                emit(
+                    tx,
+                    cancel,
+                    StreamEvent::Status {
+                        stage: "tool".into(),
+                        message: format!("{}: running {}", role.name, call.name),
+                        progress: None,
+                    },
+                )
+                .await?;
+                let (ok, body, summary) = if call.name == "ask_lead" {
+                    ask_lead(provider, model, role, task, call, sampling, tx, cancel, totals).await?
+                } else {
+                    execute_tool(&call.name, &call.arguments, &ctx, cancel).await
+                };
+                let body = self_check_note(body, repeated);
+                pending_events.push(StreamEvent::Tool {
+                    name: format!("{}: {}", role.name, call.name),
+                    arguments: call.arguments.clone(),
+                    output: summary,
+                    ok,
+                });
+                messages.push(ChatMessage::tool_result(call.id.clone(), body));
+            }
+            continue;
+        }
+        return Ok(turn.text);
     }
 }
 
@@ -893,5 +1314,35 @@ mod tests {
         assert!(prompt.contains("Demo"));
         assert!(prompt.contains("Do the demo carefully."));
         assert!(prompt.contains("No workspace folder"));
+        assert!(prompt.contains("Self-awareness and progress"));
+        assert!(!prompt.contains("delegate_task"));
+    }
+
+    #[test]
+    fn workforce_prompts_describe_roles_and_lead_reporting() {
+        let options = AgentOptions {
+            mode: AgentMode::Workforce,
+            roles: crate::types::default_agent_roles(),
+            ..Default::default()
+        };
+        let lead = build_system_prompt(&options, false);
+        assert!(lead.contains("Workforce mode"));
+        assert!(lead.contains("delegate_task"));
+        assert!(lead.contains("`researcher`"));
+        assert!(lead.contains("report back to you, the lead model"));
+        let worker = build_worker_prompt(&options, false, &options.roles[0]);
+        assert!(worker.contains("Workforce role: Researcher"));
+        assert!(worker.contains("same selected cloud model"));
+        assert!(worker.contains("ask_lead"));
+        assert!(worker.contains("lead model"));
+        assert!(worker.contains("cannot delegate to other roles"));
+        assert!(worker.contains("Self-awareness and progress"));
+        assert!(!available_tools(false, &options, false).iter().any(|tool| tool.name == "delegate_task"));
+        assert!(available_tools(false, &options, true).iter().any(|tool| tool.name == "delegate_task"));
+        let individual = AgentOptions { mode: AgentMode::Individual, roles: crate::types::default_agent_roles(), ..Default::default() };
+        let prompt = build_system_prompt(&individual, false);
+        assert!(!prompt.contains("Workforce mode"));
+        assert!(!prompt.contains("delegate_task"));
+        assert!(!available_tools(false, &individual, true).iter().any(|tool| tool.name == "delegate_task"));
     }
 }

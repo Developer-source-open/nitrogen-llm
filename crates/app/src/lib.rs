@@ -397,6 +397,8 @@ async fn stream_start(
         };
         Some(AgentOptions {
             workspace: live_settings.agent_workspace.clone().map(PathBuf::from),
+            mode: live_settings.agent_mode,
+            roles: live_settings.workforce_roles.clone(),
             allow_writes: live_settings.agent_allow_writes,
             allow_external_actions: live_settings.agent_allow_external_actions,
             denied_root: Some(state.nitrogen.store().root().to_path_buf()),
