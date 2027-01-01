@@ -39,6 +39,30 @@ impl ServerHandle {
 
 struct ServerState {
     nitrogen: Arc<Nitrogen>,
+    /// When a server key is set (NITROGEN_SERVER_KEY or `<app-data>/server.key`), /v1 routes
+    /// require `Authorization: Bearer <key>`.
+    api_key: Option<String>,
+}
+
+// The key file lets a GUI-launched app protect the endpoint without env vars. It must hold one
+// visible-ASCII key of 16–256 characters; anything else is ignored so a short key cannot protect
+// a tunneled endpoint.
+fn server_key_from_file(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let key = text.trim();
+    if key.len() < 16 || key.len() > 256 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+// NITROGEN_SERVER_KEY wins over the app-data `server.key` file. The key is never logged.
+fn resolve_server_key(nitrogen: &Nitrogen) -> Option<String> {
+    let from_env = std::env::var("NITROGEN_SERVER_KEY")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    from_env.or_else(|| server_key_from_file(&nitrogen.store().root().join("server.key")))
 }
 
 pub async fn bind(addr: SocketAddr, nitrogen: Arc<Nitrogen>) -> Result<ServerHandle, CoreError> {
@@ -49,7 +73,8 @@ pub async fn bind(addr: SocketAddr, nitrogen: Arc<Nitrogen>) -> Result<ServerHan
         .await
         .map_err(|e| CoreError::Local(format!("cannot listen on {addr}: {e}")))?;
     let addr = listener.local_addr().map_err(|e| CoreError::Local(format!("cannot read socket address: {e}")))?;
-    let state = Arc::new(ServerState { nitrogen });
+    let api_key = resolve_server_key(&nitrogen);
+    let state = Arc::new(ServerState { nitrogen, api_key });
     let app = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -84,6 +109,41 @@ fn host_allowed(headers: &HeaderMap, uri: &Uri) -> bool {
     matches!(name.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
+fn authorized(headers: &HeaderMap, expected: &Option<String>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let Some(token) = header.strip_prefix("Bearer ").or_else(|| header.strip_prefix("bearer ")) else {
+        return false;
+    };
+    let given = token.as_bytes();
+    let want = expected.as_bytes();
+    given.len() == want.len() && given.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+// A loopback Host header is required only when no API key is set. With NITROGEN_SERVER_KEY
+// set, a tunnel or reverse proxy can forward its public Host header and auth still applies.
+fn host_gate(headers: &HeaderMap, uri: &Uri, api_key: &Option<String>) -> Result<(), Response> {
+    if api_key.is_none() && !host_allowed(headers, uri) {
+        Err(forbidden_host())
+    } else {
+        Ok(())
+    }
+}
+
+fn unauthorized() -> Response {
+    error_response(
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized: send Authorization: Bearer <NITROGEN_SERVER_KEY>.",
+        FailureKind::Auth,
+    )
+}
+
 fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -113,28 +173,44 @@ fn forbidden_host() -> Response {
 }
 
 async fn list_models(State(state): State<Arc<ServerState>>, headers: HeaderMap, uri: Uri) -> Response {
-    if !host_allowed(&headers, &uri) {
-        return forbidden_host();
+    if let Err(response) = host_gate(&headers, &uri, &state.api_key) {
+        return response;
     }
-    let catalog = state.nitrogen.catalog().await;
+    if !authorized(&headers, &state.api_key) {
+        return unauthorized();
+    }
+    // The gateway asks pool hosts for `/v1/models?local=1`. Skip the cloud catalog for that
+    // request, so a pool host that also uses Nitrogen Cloud cannot recurse back through the
+    // gateway's own pool catalog fetch.
+    let local_only = uri
+        .query()
+        .map(|query| query.split('&').any(|pair| pair == "local=1"))
+        .unwrap_or(false);
+    let catalog = if local_only {
+        None
+    } else {
+        Some(state.nitrogen.catalog().await)
+    };
     let local_models = state.nitrogen.local_models().await;
     let mut data = vec![json!({
         "id": "nitrogen-auto",
         "object": "model",
         "created": 0,
         "owned_by": "nitrogen",
-        "description": "Try the free keyless cloud pool in order."
+        "description": "Try Nitrogen Cloud in order: Hugging Face models, the free Hugging Face Spaces quota, imported providers, then shared self-imported models."
     })];
     let mut seen = std::collections::HashSet::new();
-    for model in catalog.models {
-        if seen.insert(model.id.clone()) {
-            data.push(json!({
-                "id": model.id,
-                "object": "model",
-                "created": 0,
-                "owned_by": model.provider,
-                "context_length": model.context_length,
-            }));
+    if let Some(catalog) = catalog {
+        for model in catalog.models {
+            if seen.insert(model.id.clone()) {
+                data.push(json!({
+                    "id": model.id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": model.provider,
+                    "context_length": model.context_length,
+                }));
+            }
         }
     }
     data.push(json!({
@@ -148,8 +224,9 @@ async fn list_models(State(state): State<Arc<ServerState>>, headers: HeaderMap, 
         if entry.id == BUILTIN_ID {
             continue;
         }
+        // Advertise the readable name: pool hosts match imported files across apps by name.
         data.push(json!({
-            "id": format!("local:{}", entry.id),
+            "id": format!("local:{}", entry.name),
             "object": "model",
             "created": 0,
             "owned_by": "nitrogen",
@@ -230,8 +307,11 @@ async fn chat_completions(
     uri: Uri,
     Json(body): Json<ChatBody>,
 ) -> Response {
-    if !host_allowed(&headers, &uri) {
-        return forbidden_host();
+    if let Err(response) = host_gate(&headers, &uri, &state.api_key) {
+        return response;
+    }
+    if !authorized(&headers, &state.api_key) {
+        return unauthorized();
     }
     let messages = match parse_messages(&body.messages) {
         Ok(messages) => messages,
@@ -437,4 +517,60 @@ async fn chat_completions(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("nitrogen"))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(value: Option<&str>) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        if let Some(value) = value {
+            map.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn external_host_is_allowed_only_when_a_key_is_set() {
+        let uri: Uri = "/v1/models".parse().unwrap();
+        let mut remote = HeaderMap::new();
+        remote.insert(header::HOST, HeaderValue::from_static("pool.example.com"));
+        assert!(host_gate(&remote, &uri, &None).is_err());
+        assert!(host_gate(&remote, &uri, &Some("secret-key".to_string())).is_ok());
+        let mut local = HeaderMap::new();
+        local.insert(header::HOST, HeaderValue::from_static("127.0.0.1:11435"));
+        assert!(host_gate(&local, &uri, &None).is_ok());
+    }
+
+    #[test]
+    fn server_key_file_accepts_only_a_long_enough_visible_ascii_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(server_key_from_file(&dir.path().join("missing.key")), None);
+        let path = dir.path().join("server.key");
+        std::fs::write(&path, "  pool-secret-0123456789abcdef \n").unwrap();
+        assert_eq!(server_key_from_file(&path).as_deref(), Some("pool-secret-0123456789abcdef"));
+        std::fs::write(&path, "short-secret-15").unwrap();
+        assert_eq!(server_key_from_file(&path), None);
+        std::fs::write(&path, "   \n").unwrap();
+        assert_eq!(server_key_from_file(&path), None);
+        std::fs::write(&path, "has space key 0123456789").unwrap();
+        assert_eq!(server_key_from_file(&path), None);
+        std::fs::write(&path, "k".repeat(257)).unwrap();
+        assert_eq!(server_key_from_file(&path), None);
+        std::fs::write(&path, "k".repeat(16)).unwrap();
+        assert_eq!(server_key_from_file(&path), Some("k".repeat(16)));
+        std::fs::write(&path, "k".repeat(256)).unwrap();
+        assert_eq!(server_key_from_file(&path), Some("k".repeat(256)));
+    }
+
+    #[test]
+    fn server_key_is_optional_and_checked_in_constant_time() {
+        assert!(authorized(&headers(None), &None));
+        assert!(authorized(&headers(None), &Some("secret-key".to_string())) == false);
+        assert!(authorized(&headers(Some("Bearer secret-key")), &Some("secret-key".to_string())));
+        assert!(!authorized(&headers(Some("Bearer wrong-key")), &Some("secret-key".to_string())));
+        assert!(!authorized(&headers(Some("secret-key")), &Some("secret-key".to_string())));
+    }
 }

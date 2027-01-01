@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{CoreError, FailureKind};
 use crate::hf::{validate_repo, HfClient};
 use crate::local::LocalEngine;
-use crate::providers::{builtin_providers, openai_compat::http_client, Provider};
+use crate::providers::{builtin_providers_with_data_dir, openai_compat::http_client, NitrogenCloudProvider, Provider};
 use crate::registry::{
     base_model_from_tags, builtin_entry, validate_import, ModelEntry, ModelRegistry, BUILTIN_ID,
 };
@@ -47,6 +47,7 @@ pub struct Nitrogen {
     store: DataStore,
     registry: Mutex<ModelRegistry>,
     local: LocalEngine,
+    imported: Arc<RwLock<Vec<ImportedProvider>>>,
 }
 
 impl Nitrogen {
@@ -68,11 +69,20 @@ impl Nitrogen {
 
     fn build(store: DataStore, providers: Option<Vec<Arc<dyn Provider>>>) -> Result<Self, CoreError> {
         let http = http_client()?;
-        let providers = providers.unwrap_or_else(|| builtin_providers(&http));
+        let imported = Arc::new(RwLock::new(store.load_imported_providers()));
+        let providers = providers.unwrap_or_else(|| builtin_providers_with_data_dir(&http, imported.clone(), Some(store.root())));
         let hf = HfClient::new(http.clone(), store.models_dir());
         let registry = ModelRegistry::load(store.registry_path());
         let local = LocalEngine::new(hf.clone());
-        Ok(Self { http, providers, hf, store, registry: Mutex::new(registry), local })
+        Ok(Self {
+            http,
+            providers,
+            hf,
+            store,
+            registry: Mutex::new(registry),
+            local,
+            imported,
+        })
     }
 
     pub fn store(&self) -> &DataStore {
@@ -94,6 +104,67 @@ impl Nitrogen {
 
     pub fn provider_ids(&self) -> Vec<String> {
         self.providers.iter().map(|p| p.id().to_string()).collect()
+    }
+
+    pub fn imported_providers(&self) -> Vec<ImportedProvider> {
+        self.imported
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Remove any saved imported-provider key from an error before it is logged.
+    fn redact_saved_keys(&self, message: &str) -> String {
+        let mut text = message.to_string();
+        for provider in self.imported_providers() {
+            if provider.api_key.len() >= 4 {
+                text = text.replace(&provider.api_key, "[redacted]");
+            }
+        }
+        text
+    }
+
+    /// Imports or updates a provider after Nitrogen Cloud confirms its model catalog.
+    /// The API key is stored only in the local app data folder (owner-only permissions).
+    pub async fn import_provider(&self, preset_id: &str, api_key: &str) -> Result<Vec<ImportedProvider>, CoreError> {
+        let preset = provider_preset(preset_id)
+            .ok_or_else(|| CoreError::InvalidInput(format!("Unknown provider “{preset_id}”.")))?;
+        let key = api_key.trim().to_string();
+        if key.len() > 512 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(CoreError::InvalidInput(
+                "Enter a valid provider API key (printable ASCII, no spaces, up to 512 characters).".to_string(),
+            ));
+        }
+        if preset.requires_key && key.is_empty() {
+            return Err(CoreError::InvalidInput(format!("{} needs an API key.", preset.name)));
+        }
+        // Verify the key and catalog through the public gateway before saving anything.
+        let probe = NitrogenCloudProvider::new(self.http.clone());
+        probe.probe_imported(preset.id, &key).await?;
+        let mut list = self.imported_providers();
+        let entry = ImportedProvider {
+            preset: preset.id.to_string(),
+            name: preset.name.to_string(),
+            api_key: key,
+        };
+        if let Some(existing) = list.iter_mut().find(|provider| provider.preset == preset.id) {
+            *existing = entry;
+        } else {
+            list.push(entry);
+        }
+        self.store.save_imported_providers(&list)?;
+        *self.imported.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = list.clone();
+        Ok(list)
+    }
+
+    pub fn remove_imported_provider(&self, preset_id: &str) -> Result<Vec<ImportedProvider>, CoreError> {
+        let preset = provider_preset(preset_id)
+            .ok_or_else(|| CoreError::InvalidInput(format!("Unknown provider “{preset_id}”.")))?;
+        let mut list = self.imported_providers();
+        list.retain(|provider| provider.preset != preset.id);
+        self.store.save_imported_providers(&list)?;
+        *self.imported.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = list.clone();
+        Ok(list)
     }
 
     pub async fn catalog(&self) -> Catalog {
@@ -165,7 +236,18 @@ impl Nitrogen {
         Ok(entry)
     }
 
-    /// Find a live keyless provider model that serves the same hosted model as a registered entry.
+    fn cloud_gateway(&self) -> Option<(String, String)> {
+        self.providers
+            .iter()
+            .find(|provider| provider.id() == "nitrogen-cloud")
+            .map(|provider| (provider.id().to_string(), provider.name().to_string()))
+    }
+
+    /// Find the cloud route for a registered entry. With Nitrogen Cloud present, Hugging Face repo
+    /// ids go to Hugging Face Inference Providers. A self-imported file gets a cloud route when a
+    /// pool host shares that imported file (`local:<name>` or `local:<id>`) or when a hosted catalog
+    /// model has the same name. A pool route runs the shared imported file and wins over a hosted
+    /// match, which runs the hosted model, not the local file.
     pub async fn cloud_match_for_model(&self, id: &str) -> Option<CloudMatch> {
         let entry = {
             let registry = self.registry.lock().await;
@@ -175,11 +257,25 @@ impl Nitrogen {
                 registry.get(id).or_else(|| registry.find_by_name(id)).cloned()
             }
         }?;
+        if let Some((provider, provider_name)) = self.cloud_gateway() {
+            match &entry.source {
+                // The gateway sends Hugging Face repo ids to Hugging Face Inference Providers.
+                crate::registry::ModelSource::HuggingFace { repo } => {
+                    return Some(CloudMatch { provider, provider_name, model: repo.clone() });
+                }
+                // Self-imported files get a cloud route from a pool host that shares the file
+                // (`local:<name>` or `local:<id>`, preferred) or from a hosted model with the same name.
+                crate::registry::ModelSource::Local { .. } => {
+                    let catalog = self.catalog().await;
+                    return cloud_match_for_entry(&entry, &catalog.models);
+                }
+            }
+        }
         let catalog = self.catalog().await;
         cloud_match_for_entry(&entry, &catalog.models)
     }
 
-    /// Register a Hugging Face repo for local running (used by the HF browser fallback).
+    /// Register a Hugging Face repo for local running (used by the HF browser in Local mode).
     pub async fn register_hf_local(&self, repo_id: &str) -> Result<ModelEntry, CoreError> {
         let repo = repo_id.trim();
         validate_repo(repo)?;
@@ -227,15 +323,16 @@ impl Nitrogen {
     }
 
     async fn entry_for_local(&self, model: &str) -> Result<ModelEntry, CoreError> {
+        // Registered models win over the builtin keywords, so an imported model named e.g.
+        // `builtin-tune` (advertised as `local:builtin-tune`) runs its own file.
+        {
+            let registry = self.registry.lock().await;
+            if let Some(entry) = registry.get(model).or_else(|| registry.find_by_name(model)) {
+                return Ok(entry.clone());
+            }
+        }
         if model == BUILTIN_ID || model == "nitrogen-local" || model == "local" || model.starts_with("builtin") {
             return Ok(builtin_entry());
-        }
-        let registry = self.registry.lock().await;
-        if let Some(entry) = registry.get(model) {
-            return Ok(entry.clone());
-        }
-        if let Some(entry) = registry.find_by_name(model) {
-            return Ok(entry.clone());
         }
         Err(CoreError::ModelUnavailable(format!(
             "local model “{model}” is not registered. Import it again or choose the built-in SmolLM2 fallback."
@@ -254,6 +351,11 @@ impl Nitrogen {
         if let Some(rest) = model.strip_prefix("local:").or_else(|| model.strip_prefix("local/")) {
             let entry = self.entry_for_local(rest).await?;
             return Ok(Target::Local { model: entry.id });
+        }
+        // With Nitrogen Cloud configured, every other model name goes to the gateway: it resolves
+        // exact and normalized hosted copies, fails over across them, and reports missing backends.
+        if let Some((provider, _)) = self.cloud_gateway() {
+            return Ok(Target::Cloud { provider, model: model.to_string() });
         }
         let catalog = self.catalog().await;
         if let Some(found) = catalog.models.iter().find(|m| m.id == model) {
@@ -282,12 +384,12 @@ impl Nitrogen {
                 return Ok(Target::Cloud { provider: found.provider, model: found.model });
             }
             return Err(CoreError::ModelUnavailable(format!(
-                "model “{model}” is registered as a local model ({}). No live keyless cloud provider hosts a matching model; use local:{} to run it on this machine, or nitrogen-auto for the cloud pool.",
+                "model “{model}” is registered as a local model ({}). No cloud model matches it; use local:{} to run it on this machine, or nitrogen-auto for Nitrogen Cloud.",
                 entry.name, entry.id
             )));
         }
         Err(CoreError::ModelUnavailable(format!(
-            "model “{model}” is not in the live keyless catalogs. Use nitrogen-auto, local, local:<id>, or an exact catalog model id."
+            "model “{model}” is not in the live catalog. Use nitrogen-auto, local, local:<id>, or an exact catalog model id."
         )))
     }
 
@@ -437,7 +539,8 @@ impl Nitrogen {
                             can_run_local: true,
                         });
                     }
-                    tracing::warn!(provider = provider.id(), error = %err, "auto route attempt failed; trying next provider");
+                    let safe_error = self.redact_saved_keys(&err.to_string());
+                    tracing::warn!(provider = provider.id(), error = %safe_error, "auto route attempt failed; trying next provider");
                 }
             }
         }
@@ -453,7 +556,7 @@ impl Nitrogen {
         };
         Err(ChatError {
             kind,
-            message: format!("All {} free cloud routes failed. {summary}", attempts.len()),
+            message: format!("All {} cloud routes failed. {summary}", attempts.len()),
             attempts,
             can_run_local: true,
         })
@@ -505,15 +608,38 @@ impl Nitrogen {
         let repo = repo_id.trim();
         validate_repo(repo)?;
         let info = self.hf.repo_info(repo).await?;
-        let catalog = self.catalog().await;
-        let cloud_match = find_cloud_match(repo, &catalog.models);
+        let non_chat_reason = crate::hf::hf_non_chat_reason(
+            info.pipeline_tag.as_deref(),
+            info.library_name.as_deref(),
+            &info.tags,
+            &info.architectures,
+        );
+        let chat_capable = non_chat_reason.is_none();
+        let embedding_model = is_embedding_pipeline(info.pipeline_tag.as_deref().unwrap_or(""))
+            || matches!(non_chat_reason.as_deref(), Some("sentence-transformers") | Some("embedding"));
+        let cloud_match = if !chat_capable {
+            None
+        } else if let Some((provider, provider_name)) = self.cloud_gateway() {
+            Some(CloudMatch { provider, provider_name, model: repo.to_string() })
+        } else {
+            let catalog = self.catalog().await;
+            find_cloud_match(repo, &catalog.models)
+        };
         if info.gated {
+            let local_note = if chat_capable {
+                "This repository is gated on Hugging Face. Anonymous downloads are disabled, and Nitrogen never asks for a token.".to_string()
+            } else {
+                non_chat_local_note(embedding_model, non_chat_reason.as_deref().unwrap_or("model metadata"))
+            };
             return Ok(HfResolution {
                 repo_id: repo.to_string(),
                 gated: true,
                 downloads: info.downloads,
                 likes: info.likes,
                 tags: info.tags,
+                pipeline_tag: info.pipeline_tag.clone(),
+                chat_capable,
+                embedding_model,
                 gguf_files: Vec::new(),
                 safetensors_files: Vec::new(),
                 has_tokenizer: false,
@@ -523,7 +649,7 @@ impl Nitrogen {
                 local_format: None,
                 local_file: None,
                 local_size_bytes: None,
-                local_note: "This repository is gated on Hugging Face. Anonymous downloads are disabled, and Nitrogen never asks for a token.".to_string(),
+                local_note,
             });
         }
         let files = self.hf.repo_tree(repo).await?;
@@ -554,6 +680,9 @@ impl Nitrogen {
             downloads: info.downloads,
             likes: info.likes,
             tags: info.tags,
+            pipeline_tag: info.pipeline_tag.clone(),
+            chat_capable,
+            embedding_model,
             gguf_files,
             safetensors_files,
             has_tokenizer,
@@ -572,7 +701,7 @@ impl Nitrogen {
             if has_tokenizer {
                 resolution.can_run_local = true;
                 resolution.local_note = format!(
-                    "Local fallback can download {} ({}) and run it in-process with candle.",
+                    "Local mode can download {} ({}) and run it in-process with candle.",
                     chosen.path,
                     fmt_size(chosen.size)
                 );
@@ -597,13 +726,13 @@ impl Nitrogen {
                             resolution.local_format = Some("safetensors".to_string());
                             resolution.local_size_bytes = if total > 0 { Some(total) } else { None };
                             resolution.local_note = format!(
-                                "Local fallback can download {} safetensors file(s) ({}) and run this Llama checkpoint in-process with candle.",
+                                "Local mode can download {} safetensors file(s) ({}) and run this Llama checkpoint in-process with candle.",
                                 resolution.safetensors_files.len(),
                                 fmt_size(Some(total))
                             );
                         } else if model_type != "llama" {
                             resolution.local_note = format!(
-                                "Local fallback supports Llama safetensors only; this config declares “{}”. A GGUF build of the model may work through Import model.",
+                                "Local mode supports Llama safetensors only; this config declares “{}”. A GGUF build of the model may work through Import model.",
                                 if model_type.is_empty() { "unknown" } else { &model_type }
                             );
                         } else {
@@ -618,8 +747,22 @@ impl Nitrogen {
         } else {
             resolution.local_note = "This repo only has split GGUF shards or multimodal projector files; the in-process loader reads one GGUF file.".to_string();
         }
+        if let Some(reason) = &non_chat_reason {
+            resolution.can_run_local = false;
+            resolution.local_format = None;
+            resolution.local_file = None;
+            resolution.local_size_bytes = None;
+            resolution.local_note = non_chat_local_note(embedding_model, reason);
+        }
         Ok(resolution)
     }
+}
+
+fn non_chat_local_note(embedding: bool, reason: &str) -> String {
+    let kind = if embedding { "an embedding model" } else { "not a chat model" };
+    format!(
+        "This repository is {kind} ({reason}). It cannot write chat replies. Nitrogen Cloud and the local engine only hold chat conversations; choose a text-generation model instead."
+    )
 }
 
 fn fmt_size(bytes: Option<u64>) -> String {
@@ -678,12 +821,26 @@ const MATCH_SUFFIXES: &[&str] = &[
     "_w8a8",
     "-mlx",
     "_mlx",
+    ".i1",
+    "-i1",
+    "_i1",
+    ".imatrix",
+    "-imatrix",
+    "_imatrix",
+    "-instruct",
+    "_instruct",
+    "-chat",
+    "_chat",
+    "-it",
+    "_it",
 ];
 
 /// Match key ignores owner, case, punctuation, GGUF labels and common quantization suffixes.
 pub fn normalize_model_name(value: &str) -> String {
     let lower = value.trim().to_ascii_lowercase();
-    let lower = lower.split(':').next().unwrap_or(&lower);
+    // Pool models are listed as local:<id>; the namespace is not part of the name.
+    let lower = lower.strip_prefix("local:").unwrap_or(&lower);
+    let lower = lower.split(':').next().unwrap_or(lower);
     let mut last = lower.rsplit(['/', '\\']).next().unwrap_or(lower).to_string();
     loop {
         let before = last.clone();
@@ -705,27 +862,40 @@ fn usable_match_key(key: &str) -> bool {
     key.len() >= 6 && !matches!(key, "instruct" | "assistant" | "free" | "gguf" | "model" | "localmodel" | "builtin")
 }
 
+// A pool match (a host sharing the imported file as `local:<name>` or `local:<id>`) wins over a
+// hosted model with the same name, so "Use in cloud" runs the shared imported file, not a hosted
+// copy. Keys are scanned in order: the first pool match returns at once and the first hosted
+// match is kept as the fallback.
 fn cloud_match_from_keys(keys: impl IntoIterator<Item = String>, models: &[ModelInfo]) -> Option<CloudMatch> {
+    let mut hosted: Option<CloudMatch> = None;
     for key in keys {
         if !usable_match_key(&key) {
             continue;
         }
-        if let Some(m) = models.iter().find(|m| normalize_model_name(&m.id) == key) {
-            return Some(CloudMatch {
+        for m in models.iter().filter(|m| normalize_model_name(&m.id) == key) {
+            let found = CloudMatch {
                 provider: m.provider.clone(),
                 provider_name: m.provider_name.clone(),
                 model: m.id.clone(),
-            });
+            };
+            if m.id.starts_with("local:") {
+                return Some(found);
+            }
+            if hosted.is_none() {
+                hosted = Some(found);
+            }
         }
     }
-    None
+    hosted
 }
 
 fn find_cloud_match(repo: &str, models: &[ModelInfo]) -> Option<CloudMatch> {
     cloud_match_from_keys([normalize_model_name(repo)], models)
 }
 
-/// Match an imported model by its repo, weight filename or display name; local files are never uploaded.
+/// Match an imported model by its id, repo, weight filename or display name; local files are never
+/// uploaded. Pool models (`local:<name>` or `local:<id>`) route to the host that shares the imported
+/// file and win over a hosted model with the same name; a hosted match routes to that hosted model.
 pub fn cloud_match_for_entry(entry: &ModelEntry, models: &[ModelInfo]) -> Option<CloudMatch> {
     let mut keys = Vec::new();
     match &entry.source {
@@ -737,6 +907,7 @@ pub fn cloud_match_for_entry(entry: &ModelEntry, models: &[ModelInfo]) -> Option
         }
         crate::registry::ModelSource::Local { path } => keys.push(normalize_model_name(path)),
     }
+    keys.push(normalize_model_name(&entry.id));
     keys.push(normalize_model_name(&entry.name));
     cloud_match_from_keys(keys, models)
 }
@@ -755,8 +926,8 @@ mod tests {
         let models = vec![
             ModelInfo {
                 id: "koboldcpp/Llama-3.2-3B-Instruct".into(),
-                provider: "aihorde".into(),
-                provider_name: "AI Horde".into(),
+                provider: "hf".into(),
+                provider_name: "Hugging Face Inference Providers".into(),
                 context_length: None,
                 max_output_tokens: None,
                 online_workers: None,
@@ -766,8 +937,8 @@ mod tests {
             },
             ModelInfo {
                 id: "Meta-Llama-3_3-70B-Instruct".into(),
-                provider: "ovh".into(),
-                provider_name: "OVHcloud AI Endpoints".into(),
+                provider: "pool".into(),
+                provider_name: "Nitrogen Pool".into(),
                 context_length: None,
                 max_output_tokens: None,
                 online_workers: None,
@@ -777,18 +948,57 @@ mod tests {
             },
         ];
         let found = find_cloud_match("meta-llama/Llama-3.2-3B-Instruct", &models).unwrap();
-        assert_eq!(found.provider, "aihorde");
+        assert_eq!(found.provider, "hf");
         let found = find_cloud_match("meta-llama/Llama-3.3-70B-Instruct", &models).unwrap();
-        assert_eq!(found.provider, "ovh");
+        assert_eq!(found.provider, "pool");
+        let found = find_cloud_match("meta-llama/Llama-3.2-3B", &models).unwrap();
+        assert_eq!(found.provider, "hf");
         assert!(find_cloud_match("some-org/Totally-Different-Model", &models).is_none());
+    }
+
+    #[test]
+    fn cloud_matching_strips_the_pool_local_namespace() {
+        let models = vec![ModelInfo {
+            id: "local:Qwen3-8B-uncensored-Q4_K_M".into(),
+            provider: "nitrogen-cloud".into(),
+            provider_name: "Nitrogen Cloud".into(),
+            context_length: None,
+            max_output_tokens: None,
+            online_workers: None,
+            queued: None,
+            free: true,
+            note: None,
+        }];
+        let found = find_cloud_match("local:Qwen3-8B-uncensored", &models).unwrap();
+        assert_eq!(found.model, "local:Qwen3-8B-uncensored-Q4_K_M");
+        assert!(find_cloud_match("Qwen3-8B-uncensored.gguf", &models).is_some());
+        assert_ne!(normalize_model_name("local:my-model"), "local");
+        assert_eq!(normalize_model_name("local:my-model"), "mymodel");
+    }
+
+    #[test]
+    fn cloud_matching_ignores_imatrix_tags() {
+        let models = vec![ModelInfo {
+            id: "koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic-Q3_K_M.gguf".into(),
+            provider: "nitrogen-cloud".into(),
+            provider_name: "Nitrogen Cloud".into(),
+            context_length: Some(16384),
+            max_output_tokens: None,
+            online_workers: Some(1),
+            queued: Some(12),
+            free: true,
+            note: None,
+        }];
+        let found = find_cloud_match("koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic.i1-IQ4_XS", &models).unwrap();
+        assert_eq!(found.model, "koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic-Q3_K_M.gguf");
     }
 
     #[test]
     fn cloud_matching_strips_gguf_and_quant_suffixes() {
         let models = vec![ModelInfo {
             id: "koboldcpp/Qwen2.5-1.5B-Instruct".into(),
-            provider: "aihorde".into(),
-            provider_name: "AI Horde".into(),
+            provider: "hf".into(),
+            provider_name: "Hugging Face Inference Providers".into(),
             context_length: None,
             max_output_tokens: None,
             online_workers: None,
@@ -805,8 +1015,8 @@ mod tests {
     fn cloud_matching_works_for_imported_entries() {
         let models = vec![ModelInfo {
             id: "koboldcpp/Llama-3.2-3B-Instruct".into(),
-            provider: "aihorde".into(),
-            provider_name: "AI Horde".into(),
+            provider: "hf".into(),
+            provider_name: "Hugging Face Inference Providers".into(),
             context_length: None,
             max_output_tokens: None,
             online_workers: None,

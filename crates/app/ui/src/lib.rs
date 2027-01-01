@@ -4,6 +4,7 @@ mod icons;
 mod instrument;
 mod markdown;
 mod modals;
+mod providers_modal;
 mod rail;
 mod state;
 mod thread;
@@ -116,10 +117,10 @@ fn BootScreen() -> impl IntoView {
             <div class="boot-inner">
                 <div class="boot-brand">
                     <BrandMark size=32/>
-                    <span class="wordmark">"Nitrogen"</span>
+                    <span class="wordmark">"nitrogen"</span>
                 </div>
                 <p class="boot-line">"Opening your local data folder…"</p>
-                <p class="boot-hint">"No account. No key. No telemetry."</p>
+                <p class="boot-hint">"No account. No telemetry."</p>
             </div>
         </div>
     }
@@ -133,7 +134,7 @@ fn BootErrorScreen(#[prop(into)] message: String) -> impl IntoView {
             <div class="boot-inner boot-error">
                 <div class="boot-brand">
                     <BrandMark size=32/>
-                    <span class="wordmark">"Nitrogen"</span>
+                    <span class="wordmark">"nitrogen"</span>
                 </div>
                 <p class="boot-title">"Nitrogen could not open its local state."</p>
                 <p class="form-error">{message}</p>

@@ -96,7 +96,26 @@ pub struct SettingsResult {
 pub struct ImportResult {
     pub model: ModelEntry,
     pub local_models: Vec<ModelEntry>,
-    pub cloud_match: Option<CloudMatch>,
+}
+
+/// Provider status for the UI. The API key never crosses this boundary.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportedProviderDto {
+    pub preset: String,
+    pub name: String,
+    pub has_key: bool,
+}
+
+fn imported_provider_dtos(nitrogen: &Nitrogen) -> Vec<ImportedProviderDto> {
+    nitrogen
+        .imported_providers()
+        .into_iter()
+        .map(|provider| ImportedProviderDto {
+            preset: provider.preset,
+            name: provider.name,
+            has_key: !provider.api_key.is_empty(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,7 +218,7 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
 
 #[tauri::command]
 fn new_chat() -> Chat {
-    Chat::new("New thread")
+    Chat::new("New session")
 }
 
 #[tauri::command]
@@ -218,7 +237,7 @@ fn delete_chat(state: State<'_, AppState>, id: String) -> Result<Vec<ChatSummary
         let run = state.run.lock().unwrap();
         if let Some(run) = run.as_ref() {
             if !run.finished && run.chat_id == id {
-                return Err("A reply is still streaming. Stop it before deleting this thread.".to_string());
+                return Err("A reply is still streaming. Stop it before deleting this session.".to_string());
             }
         }
     }
@@ -243,6 +262,52 @@ async fn local_models(state: State<'_, AppState>) -> Result<Vec<ModelEntry>, Str
     Ok(state.nitrogen.local_models().await)
 }
 
+/// The cloud route for a registered model: the repo id for a Hugging Face import, a hosted or
+/// pool model with the same name for a local file, or None when Nitrogen Cloud has no route.
+#[tauri::command(rename_all = "snake_case")]
+async fn cloud_match(state: State<'_, AppState>, id: String) -> Result<Option<CloudMatch>, String> {
+    Ok(state.nitrogen.cloud_match_for_model(&id).await)
+}
+
+#[tauri::command]
+fn list_imported_providers(state: State<'_, AppState>) -> Vec<ImportedProviderDto> {
+    imported_provider_dtos(&state.nitrogen)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn import_provider(
+    state: State<'_, AppState>,
+    preset: String,
+    api_key: String,
+) -> Result<Vec<ImportedProviderDto>, String> {
+    let state = state.inner().clone();
+    state
+        .nitrogen
+        .import_provider(&preset, &api_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(imported_provider_dtos(&state.nitrogen))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn remove_imported_provider(state: State<'_, AppState>, preset: String) -> Result<Vec<ImportedProviderDto>, String> {
+    let state = state.inner().clone();
+    state.nitrogen.remove_imported_provider(&preset).map_err(|e| e.to_string())?;
+    // If a model from this provider was selected, fall back to Auto route.
+    let clean = preset.trim().to_ascii_lowercase();
+    let prefix = format!("imported:{clean}:");
+    let mut settings = state.settings.lock().unwrap().clone();
+    if let Target::Cloud { model, .. } = &settings.target {
+        if model.starts_with(&prefix) {
+            settings.target = Target::Auto;
+            if let Ok(saved) = state.nitrogen.store().save_settings(&settings) {
+                *state.settings.lock().unwrap() = saved;
+            }
+        }
+    }
+    Ok(imported_provider_dtos(&state.nitrogen))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn hf_search(
     state: State<'_, AppState>,
@@ -263,11 +328,21 @@ async fn hf_inspect(state: State<'_, AppState>, repo_id: String) -> Result<HfRes
     state.nitrogen.hf_resolve(&repo_id).await.map_err(|e| e.to_string())
 }
 
+fn local_mode_required(target: &Target) -> Result<(), String> {
+    if target.is_local() {
+        Ok(())
+    } else {
+        Err("Hugging Face local runs are available only in Local mode. Choose a local model from the model list first.".to_string())
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn hf_run_local(state: State<'_, AppState>, repo_id: String) -> Result<ImportResult, String> {
+    let target = state.settings.lock().unwrap().target.clone();
+    local_mode_required(&target)?;
     let model = state.nitrogen.register_hf_local(&repo_id).await.map_err(|e| e.to_string())?;
     let local_models = state.nitrogen.local_models().await;
-    Ok(ImportResult { model, local_models, cloud_match: None })
+    Ok(ImportResult { model, local_models })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -276,7 +351,6 @@ async fn import_model(
     name: String,
     source: String,
     tokenizer: Option<String>,
-    resolve_cloud: Option<bool>,
 ) -> Result<ImportResult, String> {
     let tokenizer = tokenizer.and_then(|t| {
         let trimmed = t.trim().to_string();
@@ -292,12 +366,7 @@ async fn import_model(
         .await
         .map_err(|e| e.to_string())?;
     let local_models = state.nitrogen.local_models().await;
-    let cloud_match = if resolve_cloud.unwrap_or(true) {
-        state.nitrogen.cloud_match_for_model(&model.id).await
-    } else {
-        None
-    };
-    Ok(ImportResult { model, local_models, cloud_match })
+    Ok(ImportResult { model, local_models })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -344,10 +413,8 @@ async fn stream_start(
 ) -> Result<StreamStart, String> {
     let state = state.inner().clone();
     let live_settings = state.settings.lock().unwrap().clone();
-    let agent_on = agent.unwrap_or(live_settings.agent_enabled);
-    if agent_on && target.is_local() {
-        return Err("Agent mode needs a cloud model. Pick Auto route or a cloud model, or turn Agent off to chat with a local model. No local model was loaded or downloaded.".to_string());
-    }
+    // Agent mode is always on. Local targets run plain chat because the local engine has no tools.
+    let agent_on = agent.unwrap_or(live_settings.agent_enabled) && !target.is_local();
     {
         let run = state.run.lock().unwrap();
         if let Some(run) = run.as_ref() {
@@ -364,7 +431,7 @@ async fn stream_start(
     }
 
     let mut clean = chat;
-    if clean.title.trim().is_empty() || clean.title == "New thread" {
+    if clean.title.trim().is_empty() || clean.title == "New session" {
         let first_user = clean
             .messages
             .iter()
@@ -620,7 +687,7 @@ fn finalize_run(
     }
     let (saved_chat, save_error) = match nitrogen.store().save_chat(&saved) {
         Ok(chat) => (Some(chat), None),
-        Err(err) => (Some(saved), Some(format!("Reply finished, but saving the thread failed: {err}"))),
+        Err(err) => (Some(saved), Some(format!("Reply finished, but saving the session failed: {err}"))),
     };
     let error = if cancelled { None } else { outcome.err() };
     let mut run = run_shared.lock().unwrap();
@@ -848,6 +915,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // While the local endpoint (pool host) is on, closing the window only hides it:
+                // the process must stay alive to answer /v1 requests. Quit with Cmd+Q or the app menu.
+                let state = window.app_handle().state::<AppState>();
+                let endpoint_on = state.settings.lock().unwrap().endpoint_enabled;
+                if endpoint_on {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                return;
+            }
             if let tauri::WindowEvent::DragDrop(drop) = event {
                 let state = window.app_handle().state::<AppState>();
                 let mut queue = state.drops.lock().unwrap();
@@ -876,6 +954,10 @@ pub fn run() {
             delete_chat,
             refresh_catalog,
             local_models,
+            cloud_match,
+            list_imported_providers,
+            import_provider,
+            remove_imported_provider,
             hf_search,
             hf_inspect,
             hf_run_local,
@@ -897,12 +979,33 @@ pub fn run() {
             open_connect_link
         ]);
 
-    builder
-        .run(tauri::generate_context!())
+    let app = builder
+        .build(tauri::generate_context!())
         .expect("Nitrogen LLM could not start its window");
+    app.run(|app, event| {
+        // Clicking the Dock icon while the window is hidden (endpoint on) brings it back.
+        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
+    });
 }
 
 fn path_strings(paths: &[PathBuf]) -> Vec<String> {
     paths.iter().map(|p| p.to_string_lossy().to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hf_local_run_requires_local_mode() {
+        assert!(local_mode_required(&Target::Auto).is_err());
+        assert!(local_mode_required(&Target::Cloud { provider: "nitrogen-cloud".into(), model: "m".into() }).is_err());
+        assert!(local_mode_required(&Target::Local { model: "builtin".into() }).is_ok());
+    }
 }
 

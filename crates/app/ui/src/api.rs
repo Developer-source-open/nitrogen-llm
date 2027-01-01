@@ -1,4 +1,4 @@
-use nitrogen_types::{Chat, ChatError, CloudMatch, MessageMeta, Settings, StreamEvent};
+use nitrogen_types::{Chat, ChatError, MessageMeta, Settings, StreamEvent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,12 +43,17 @@ pub struct SettingsResult {
     pub endpoint: EndpointStatus,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ImportedProviderDto {
+    pub preset: String,
+    pub name: String,
+    pub has_key: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ImportResult {
     pub model: ModelEntry,
     pub local_models: Vec<ModelEntry>,
-    #[serde(default)]
-    pub cloud_match: Option<CloudMatch>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

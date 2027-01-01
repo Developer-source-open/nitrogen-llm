@@ -22,10 +22,6 @@ pub fn Icon(#[prop(into)] name: String, #[prop(optional)] size: Option<u32>) -> 
             <circle cx="10.5" cy="10.5" r="5.5"/>
             <path d="M15 15l5 5"/>
         }.into_any(),
-        "hub" => view! {
-            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
-            <path d="M12 3v18M4 7.5l8 4.5 8-4.5"/>
-        }.into_any(),
         "import" => view! {
             <path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M4 19h16"/>
         }.into_any(),
@@ -110,7 +106,7 @@ pub fn Icon(#[prop(into)] name: String, #[prop(optional)] size: Option<u32>) -> 
     }
 }
 
-/// Brand mark: an N whose diagonal is the single signal accent.
+/// Brand mark: a monochrome N inside a square.
 #[component]
 pub fn BrandMark(#[prop(optional)] size: Option<u32>) -> impl IntoView {
     let px = size.unwrap_or(26);
@@ -118,7 +114,7 @@ pub fn BrandMark(#[prop(optional)] size: Option<u32>) -> impl IntoView {
         <svg class="brand-mark" width=px height=px viewBox="0 0 32 32" fill="none" aria-hidden="true">
             <rect x="1" y="1" width="30" height="30" stroke="currentColor" stroke-width="1.5"/>
             <path d="M9 24V8M23 24V8" stroke="currentColor" stroke-width="2.25" stroke-linecap="square"/>
-            <path d="M9 8l14 16" stroke="var(--accent)" stroke-width="2.25" stroke-linecap="square"/>
+            <path d="M9 8l14 16" stroke="currentColor" stroke-width="2.25" stroke-linecap="square"/>
         </svg>
     }
 }

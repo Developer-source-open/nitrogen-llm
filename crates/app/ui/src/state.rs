@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use nitrogen_types::{
-    title_from_prompt, Catalog, Chat, ChatError, ChatMessage, FailureKind, Role, Sampling, Settings, StreamEvent, Target, ThemePref,
+    title_from_prompt, Catalog, Chat, ChatError, ChatMessage, CloudMatch, FailureKind, Role, Sampling, Settings, StreamEvent, Target, ThemePref,
 };
 use serde_json::json;
 
@@ -61,8 +63,8 @@ pub enum Modal {
     None,
     Palette,
     Models,
-    Hf,
     Import,
+    Providers,
     Settings,
     Agent,
     Workforce,
@@ -209,6 +211,12 @@ pub struct AppCtx {
     pub save_seq: RwSignal<u64>,
     pub deleting: RwSignal<Option<String>>,
     pub deleting_model: RwSignal<Option<String>>,
+    /// Cloud route per imported model id: `Some(route)` = route exists now, `None` = checked with
+    /// no route now, absent = not checked yet.
+    pub imported_routes: RwSignal<HashMap<String, Option<CloudMatch>>>,
+    pub imported_checking: RwSignal<Option<String>>,
+    pub imported_routes_seq: RwSignal<u64>,
+    pub models_query: RwSignal<String>,
     pub notice: RwSignal<Option<String>>,
     pub notice_seq: RwSignal<u64>,
     pub import_name: RwSignal<String>,
@@ -224,7 +232,7 @@ impl AppCtx {
     pub fn new() -> Self {
         let now = Chat {
             id: String::new(),
-            title: "New thread".to_string(),
+            title: "New session".to_string(),
             created_at: String::new(),
             updated_at: String::new(),
             messages: Vec::new(),
@@ -258,6 +266,10 @@ impl AppCtx {
             save_seq: RwSignal::new(0),
             deleting: RwSignal::new(None),
             deleting_model: RwSignal::new(None),
+            imported_routes: RwSignal::new(HashMap::new()),
+            imported_checking: RwSignal::new(None),
+            imported_routes_seq: RwSignal::new(0),
+            models_query: RwSignal::new(String::new()),
             notice: RwSignal::new(None),
             notice_seq: RwSignal::new(0),
             import_name: RwSignal::new(String::new()),
@@ -409,6 +421,7 @@ pub fn refresh_catalog(ctx: AppCtx) {
             Ok(catalog) => {
                 ctx.catalog.set(Some(catalog));
                 ctx.catalog_error.set(None);
+                refresh_imported_routes(ctx);
             }
             Err(err) => ctx.catalog_error.set(Some(err)),
         }
@@ -423,11 +436,6 @@ pub fn boot(ctx: AppCtx) {
         match call::<Bootstrap>("bootstrap", json!({})).await {
             Ok(boot) => {
                 ctx.settings.set(boot.settings.clone());
-                if boot.settings.agent_enabled && boot.settings.target.is_local() {
-                    ctx.settings.update(|s| s.agent_enabled = false);
-                    save_settings_now(ctx);
-                    show_notice(ctx, "Agent mode was turned off because the selected model is local. Agent mode needs a cloud model.");
-                }
                 ctx.chats.set(boot.chats.clone());
                 ctx.local_models.set(boot.local_models);
                 ctx.device_name.set(boot.device_name);
@@ -463,7 +471,7 @@ pub fn boot(ctx: AppCtx) {
 
 pub fn open_chat(ctx: AppCtx, id: String) {
     if ctx.streaming.get_untracked() {
-        show_notice(ctx, "Stop the reply before switching threads.");
+        show_notice(ctx, "Stop the reply before switching sessions.");
         return;
     }
     spawn_local(async move {
@@ -477,14 +485,14 @@ pub fn open_chat(ctx: AppCtx, id: String) {
                 persist_settings(ctx);
                 focus_composer_later(ctx);
             }
-            Err(err) => show_notice(ctx, format!("Could not open that thread: {err}")),
+            Err(err) => show_notice(ctx, format!("Could not open that session: {err}")),
         }
     });
 }
 
 pub fn new_thread(ctx: AppCtx) {
     if ctx.streaming.get_untracked() {
-        show_notice(ctx, "Stop the reply before starting another thread.");
+        show_notice(ctx, "Stop the reply before starting another session.");
         return;
     }
     spawn_local(async move {
@@ -499,14 +507,14 @@ pub fn new_thread(ctx: AppCtx) {
                 persist_settings(ctx);
                 focus_composer_later(ctx);
             }
-            Err(err) => show_notice(ctx, format!("Could not start a new thread: {err}")),
+            Err(err) => show_notice(ctx, format!("Could not start a new session: {err}")),
         }
     });
 }
 
 pub fn delete_thread(ctx: AppCtx, id: String) {
     if ctx.streaming.get_untracked() {
-        show_notice(ctx, "Stop the reply before deleting a thread.");
+        show_notice(ctx, "Stop the reply before deleting a session.");
         return;
     }
     let active_id = ctx.active_chat.get_untracked().id;
@@ -519,7 +527,7 @@ pub fn delete_thread(ctx: AppCtx, id: String) {
                     new_thread(ctx);
                 }
             }
-            Err(err) => show_notice(ctx, format!("Thread was not deleted: {err}")),
+            Err(err) => show_notice(ctx, format!("Session was not deleted: {err}")),
         }
     });
 }
@@ -529,17 +537,11 @@ pub fn set_target(ctx: AppCtx, target: Target) {
         show_notice(ctx, "Stop the reply before switching models.");
         return;
     }
-    let was_agent = ctx.settings.get_untracked().agent_enabled;
-    let going_local = target.is_local();
+    ctx.imported_checking.set(None);
     ctx.settings.update(|s| {
         s.target = target;
-        if going_local {
-            s.agent_enabled = false;
-        }
+        s.agent_enabled = true;
     });
-    if going_local && was_agent {
-        show_notice(ctx, "Agent mode turned off: local models run plain chat and cannot use agent tools.");
-    }
     ctx.modal.set(Modal::None);
     persist_settings(ctx);
     if ctx.modal.get_untracked() == Modal::None {
@@ -547,9 +549,107 @@ pub fn set_target(ctx: AppCtx, target: Target) {
     }
 }
 
+/// Open the models list. A search query pre-fills the box, so matching rows (for example a just
+/// imported model under "Your models") move to the top of the list.
+pub fn open_models(ctx: AppCtx, query: Option<String>) {
+    ctx.models_query.set(query.unwrap_or_default());
+    ctx.modal.set(Modal::Models);
+}
+
+/// (local active, cloud active) for one imported model row.
+pub fn imported_mode_state(target: &Target, routes: &HashMap<String, Option<CloudMatch>>, id: &str) -> (bool, bool) {
+    let local = matches!(target, Target::Local { model } if model == id);
+    let cloud = routes
+        .get(id)
+        .and_then(|route| route.as_ref())
+        .is_some_and(|m| matches!(target, Target::Cloud { provider, model } if provider == &m.provider && model == &m.model));
+    (local, cloud)
+}
+
+/// Re-check the cloud route for every imported model. A route is `Some` when Nitrogen Cloud can
+/// route the model now (a pool host shares it, or a hosted model has its name), `None` when it was
+/// checked with no route, and an absent id was not checked yet.
+pub fn refresh_imported_routes(ctx: AppCtx) {
+    let imported: Vec<String> = ctx
+        .local_models
+        .get_untracked()
+        .into_iter()
+        .filter(|m| !m.builtin)
+        .map(|m| m.id)
+        .collect();
+    // A newer refresh or a click-time check bumps the sequence and wins over this pass, so a slow
+    // prefetch reply never overwrites a fresher route in the map.
+    let seq = ctx.imported_routes_seq.get_untracked().wrapping_add(1);
+    ctx.imported_routes_seq.set(seq);
+    spawn_local(async move {
+        for id in imported {
+            if ctx.imported_routes_seq.get_untracked() != seq {
+                break;
+            }
+            if let Ok(route) = call::<Option<CloudMatch>>("cloud_match", json!({ "id": id })).await {
+                if ctx.imported_routes_seq.get_untracked() != seq {
+                    break;
+                }
+                ctx.imported_routes.update(|map| {
+                    map.insert(id, route);
+                });
+            }
+        }
+    });
+}
+
+/// Pick an imported model for cloud chat. The route is resolved again at click time so a pool host
+/// that just came online is used. The model file is never uploaded.
+pub fn pick_imported_cloud(ctx: AppCtx, id: String, name: String) {
+    if ctx.streaming.get_untracked() {
+        show_notice(ctx, "Stop the reply before switching models.");
+        return;
+    }
+    if ctx.imported_checking.get_untracked().as_deref() == Some(id.as_str()) {
+        return;
+    }
+    ctx.imported_checking.set(Some(id.clone()));
+    spawn_local(async move {
+        let result = call::<Option<CloudMatch>>("cloud_match", json!({ "id": id.clone() })).await;
+        // A later pick (Local, or another model) clears the pending check; never override it.
+        if ctx.imported_checking.get_untracked().as_deref() != Some(id.as_str()) {
+            return;
+        }
+        ctx.imported_checking.set(None);
+        match result {
+            Ok(Some(m)) => {
+                ctx.imported_routes_seq.update(|s| *s = s.wrapping_add(1));
+                ctx.imported_routes.update(|map| {
+                    map.insert(id, Some(m.clone()));
+                });
+                set_target(ctx, Target::Cloud { provider: m.provider.clone(), model: m.model.clone() });
+                show_notice(ctx, format!("Using “{name}” in the cloud on {} ({}).", m.provider_name, m.model));
+            }
+            Ok(None) => {
+                ctx.imported_routes_seq.update(|s| *s = s.wrapping_add(1));
+                ctx.imported_routes.update(|map| {
+                    map.insert(id, None);
+                });
+                show_notice(ctx, format!("No cloud route now for “{name}”. Share it from a pool host, or use it locally."));
+            }
+            Err(err) => show_notice(ctx, format!("Could not check the cloud route for “{name}”: {err}")),
+        }
+    });
+}
+
+/// Pick an imported model for local chat with the in-process candle engine.
+pub fn pick_imported_local(ctx: AppCtx, id: String, name: String) {
+    if ctx.streaming.get_untracked() {
+        show_notice(ctx, "Stop the reply before switching models.");
+        return;
+    }
+    set_target(ctx, Target::Local { model: id });
+    show_notice(ctx, format!("Using “{name}” locally on this machine."));
+}
+
 fn target_wire(ctx: AppCtx, target: &Target) -> (&'static str, String, String) {
     match target {
-        Target::Auto => ("auto", "Auto route".to_string(), "free cloud pool".to_string()),
+        Target::Auto => ("auto", "Auto route".to_string(), "Nitrogen Cloud".to_string()),
         Target::Cloud { provider, model } => {
             let name = provider_label(ctx, provider);
             ("cloud", name, model.clone())
@@ -590,26 +690,23 @@ pub fn send_message(ctx: AppCtx) {
     }
     let mut chat = ctx.active_chat.get_untracked();
     if chat.id.is_empty() {
-        show_notice(ctx, "Threads are not ready yet. Wait for the app to finish opening.");
+        show_notice(ctx, "Sessions are not ready yet. Wait for the app to finish opening.");
         return;
     }
     let was_empty = chat.messages.iter().all(|m| m.role != Role::User);
     chat.messages.push(ChatMessage::new(Role::User, text.clone()));
-    if was_empty || chat.title.trim().is_empty() || chat.title == "New thread" {
+    if was_empty || chat.title.trim().is_empty() || chat.title == "New session" {
         chat.title = title_from_prompt(&text);
     }
     ctx.input.set(String::new());
     ctx.active_chat.set(chat.clone());
     let settings = ctx.settings.get_untracked();
-    if settings.agent_enabled && settings.target.is_local() {
-        show_notice(ctx, "Agent mode needs a cloud model. Pick Auto route or a cloud model, or turn Agent off for local chat.");
-        return;
-    }
     begin_generation(ctx, chat, settings.target, settings.sampling);
 }
 
 fn begin_generation(ctx: AppCtx, chat: Chat, target: Target, sampling: Sampling) {
-    let agent = ctx.settings.get_untracked().agent_enabled && !target.is_local();
+    // Agent mode is always on for cloud targets; local targets run plain chat.
+    let agent = !target.is_local();
     ctx.pending_local.set(false);
     ctx.cancel_requested.set(false);
     ctx.live.set(fresh_live(ctx, &chat.id, &target));
@@ -871,7 +968,6 @@ pub fn run_local_instead(ctx: AppCtx) {
     let sampling = ctx.settings.get_untracked().sampling;
     ctx.settings.update(|s| {
         s.target = target.clone();
-        s.agent_enabled = false;
     });
     ctx.active_chat.set(chat.clone());
     persist_settings(ctx);
@@ -948,26 +1044,28 @@ pub fn suggest_model_name(source: &str) -> String {
     last.to_string()
 }
 
-pub fn apply_import_result(ctx: AppCtx, result: ImportResult, local_message: String, force_local: bool) {
+pub fn apply_import_result(ctx: AppCtx, result: ImportResult, force_local: bool) {
     let id = result.model.id.clone();
     let name = result.model.name.clone();
     ctx.local_models.set(result.local_models);
-    let local_mode = matches!(ctx.settings.get_untracked().target, Target::Local { .. });
-    if force_local || local_mode {
+    if force_local {
+        refresh_imported_routes(ctx);
         ctx.settings.update(|s| {
             s.target = Target::Local { model: id };
-            s.agent_enabled = false;
         });
-        show_notice(ctx, local_message);
-    } else if let Some(m) = result.cloud_match {
-        ctx.settings.update(|s| s.target = Target::Cloud { provider: m.provider.clone(), model: m.model.clone() });
-        show_notice(ctx, format!("Added “{name}”. Cloud mode uses {} on {}; your file stays on this machine.", m.model, m.provider_name));
-    } else {
-        show_notice(ctx, format!("Added “{name}”. No free cloud route hosts a matching model; switch to Local to run it, or pick a hosted model."));
+        show_notice(ctx, format!("Using “{name}” locally. Weights download on the first local message."));
+        ctx.modal.set(Modal::None);
+        persist_settings(ctx);
+        focus_composer_later(ctx);
+        return;
     }
-    ctx.modal.set(Modal::None);
-    persist_settings(ctx);
-    focus_composer_later(ctx);
+    // The model joins the models list like any other model; its row has Cloud and Local buttons.
+    ctx.imported_routes.update(|map| {
+        map.remove(&id);
+    });
+    refresh_imported_routes(ctx);
+    show_notice(ctx, format!("Added “{name}” to the models list. Pick Cloud or Local."));
+    open_models(ctx, Some(name.clone()));
 }
 
 pub fn delete_local_model(ctx: AppCtx, id: String) {
@@ -983,6 +1081,9 @@ pub fn delete_local_model(ctx: AppCtx, id: String) {
                 if selected {
                     ctx.settings.update(|s| s.target = Target::Local { model: "builtin".to_string() });
                 }
+                ctx.imported_routes.update(|map| {
+                    map.remove(&id);
+                });
                 ctx.deleting_model.set(None);
                 show_notice(ctx, "Removed the local model and its cached weights.");
             }

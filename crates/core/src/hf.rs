@@ -24,6 +24,8 @@ pub struct HfRepoInfo {
     pub likes: u64,
     pub tags: Vec<String>,
     pub pipeline_tag: Option<String>,
+    pub library_name: Option<String>,
+    pub architectures: Vec<String>,
     pub last_modified: Option<String>,
 }
 
@@ -144,6 +146,13 @@ impl HfClient {
                 .map(|tags| tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
             pipeline_tag: value.get("pipeline_tag").and_then(Value::as_str).map(str::to_string),
+            library_name: value.get("library_name").and_then(Value::as_str).map(str::to_string),
+            architectures: value
+                .get("config")
+                .and_then(|config| config.get("architectures"))
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
             last_modified: value
                 .get("lastModified")
                 .or_else(|| value.get("last_modified"))
@@ -445,6 +454,52 @@ fn parse_gated(value: Option<&Value>) -> bool {
     }
 }
 
+/// Returns a short reason when Hugging Face metadata shows that a repo is not a chat model.
+/// An explicit pipeline tag wins; library, tags and config architectures are fallbacks.
+pub fn hf_non_chat_reason(
+    pipeline_tag: Option<&str>,
+    library_name: Option<&str>,
+    tags: &[String],
+    architectures: &[String],
+) -> Option<String> {
+    if let Some(tag) = pipeline_tag.map(str::trim).filter(|tag| !tag.is_empty()) {
+        return if crate::types::is_non_chat_pipeline(tag) {
+            Some(tag.to_ascii_lowercase())
+        } else {
+            None
+        };
+    }
+    if library_name.map(|name| name.trim().eq_ignore_ascii_case("sentence-transformers")).unwrap_or(false) {
+        return Some("sentence-transformers".to_string());
+    }
+    if tags.iter().any(|tag| {
+        tag.eq_ignore_ascii_case("sentence-transformers")
+            || tag.eq_ignore_ascii_case("feature-extraction")
+            || tag.eq_ignore_ascii_case("text-embeddings-inference")
+    }) {
+        return Some("embedding".to_string());
+    }
+    const ENCODER_ARCHITECTURES: &[&str] = &[
+        "bert",
+        "distilbert",
+        "roberta",
+        "xlmroberta",
+        "mpnet",
+        "electra",
+        "albert",
+        "deberta",
+        "clip",
+        "sentencetransformer",
+    ];
+    if let Some(architecture) = architectures.iter().find(|architecture| {
+        let lower = architecture.to_ascii_lowercase();
+        ENCODER_ARCHITECTURES.iter().any(|prefix| lower.starts_with(prefix))
+    }) {
+        return Some(architecture.clone());
+    }
+    None
+}
+
 fn hf_status_error(status: u16, body: &str) -> CoreError {
     let detail = serde_json::from_str::<Value>(body)
         .ok()
@@ -483,6 +538,25 @@ mod tests {
         assert!(!is_valid_repo_id("owner"));
         assert!(!is_valid_repo_id("owner/name/extra"));
         assert!(!is_valid_repo_id("owner/"));
+    }
+
+    #[test]
+    fn non_chat_hugging_face_metadata_is_detected() {
+        let tags = vec!["sentence-transformers".to_string(), "feature-extraction".to_string()];
+        assert_eq!(
+            hf_non_chat_reason(Some("sentence-similarity"), Some("sentence-transformers"), &tags, &["BertModel".to_string()]),
+            Some("sentence-similarity".to_string())
+        );
+        assert_eq!(hf_non_chat_reason(Some("feature-extraction"), None, &[], &[]), Some("feature-extraction".to_string()));
+        assert_eq!(hf_non_chat_reason(Some("text-to-speech"), None, &[], &[]), Some("text-to-speech".to_string()));
+        assert_eq!(
+            hf_non_chat_reason(Some("text-generation"), Some("transformers"), &[], &["LlamaForCausalLM".to_string()]),
+            None
+        );
+        assert_eq!(hf_non_chat_reason(None, Some("sentence-transformers"), &tags, &[]), Some("sentence-transformers".to_string()));
+        assert_eq!(hf_non_chat_reason(None, None, &tags, &[]), Some("embedding".to_string()));
+        assert_eq!(hf_non_chat_reason(None, None, &[], &["BertModel".to_string()]), Some("BertModel".to_string()));
+        assert_eq!(hf_non_chat_reason(None, None, &[], &["LlamaForCausalLM".to_string()]), None);
     }
 
     #[test]

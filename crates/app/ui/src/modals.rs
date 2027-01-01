@@ -1,7 +1,10 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nitrogen_types::{build_custom_role, AgentMode, HfModelSummary, HfResolution, HfSearchPage, Skill, Target, ThemePref};
+use nitrogen_types::{
+    build_custom_role, is_non_chat_pipeline, AgentMode, HfModelSummary, HfResolution, HfSearchPage, Skill, Target, ThemePref,
+};
 use serde_json::json;
+use wasm_bindgen::JsCast;
 
 use crate::api::{ComposioStatusDto, ComposioToolkitDto, ConnectLinkDto, ImportResult};
 use crate::bridge::{self, call};
@@ -17,8 +20,8 @@ pub fn ModalHost() -> impl IntoView {
             Modal::None => return ().into_any(),
             Modal::Palette => view! { <PaletteModal/> }.into_any(),
             Modal::Models => view! { <ModelsModal/> }.into_any(),
-            Modal::Hf => view! { <HfModal/> }.into_any(),
             Modal::Import => view! { <ImportModal/> }.into_any(),
+            Modal::Providers => view! { <crate::providers_modal::ProvidersModal/> }.into_any(),
             Modal::Settings => view! { <SettingsModal/> }.into_any(),
             Modal::Agent => view! { <AgentModal/> }.into_any(),
             Modal::Workforce => view! { <WorkforceModal/> }.into_any(),
@@ -26,7 +29,20 @@ pub fn ModalHost() -> impl IntoView {
             Modal::Integrations => view! { <IntegrationsModal/> }.into_any(),
         };
         view! {
-            <div class="modal-backdrop" on:click=move |_| ctx.modal.set(Modal::None)>
+            // Close only on the backdrop itself. A button inside a modal that switches to another
+            // modal removes its own modal from the page during the click; the click then reaches
+            // the shared backdrop, whose target is that button, not the backdrop.
+            <div class="modal-backdrop" on:click=move |ev| {
+                let on_backdrop = ev
+                    .target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|element| element.get_attribute("class"))
+                    .map(|class| class.split_whitespace().any(|name| name == "modal-backdrop"))
+                    .unwrap_or(false);
+                if on_backdrop {
+                    ctx.modal.set(Modal::None);
+                }
+            }>
                 {inner}
             </div>
         }.into_any()
@@ -53,8 +69,8 @@ struct PaletteItem {
 enum PaletteAction {
     NewThread,
     Models,
-    Hf,
     Import,
+    Providers,
     Settings,
     Agent,
     Workforce,
@@ -65,6 +81,8 @@ enum PaletteAction {
     Retry,
     LocalFallback,
     Target(Target),
+    ImportedCloud { id: String, name: String },
+    ImportedLocal { id: String, name: String },
 }
 
 fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
@@ -74,19 +92,20 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
     let settings = ctx.settings.get_untracked();
     let catalog = ctx.catalog.get_untracked();
     let locals = ctx.local_models.get_untracked();
+    let routes = ctx.imported_routes.get_untracked();
     let mut items: Vec<PaletteItem> = Vec::new();
 
     if !streaming {
         items.push(PaletteItem {
-            group: "Thread",
-            label: "New thread".to_string(),
+            group: "Session",
+            label: "New session".to_string(),
             hint: mod_key_hint(ctx, "N"),
             icon: "plus",
             action: PaletteAction::NewThread,
         });
     } else {
         items.push(PaletteItem {
-            group: "Thread",
+            group: "Session",
             label: "Stop generation".to_string(),
             hint: "cancel the streaming reply".to_string(),
             icon: "stop",
@@ -118,13 +137,6 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
         icon: "route",
         action: PaletteAction::Models,
     });
-    items.push(PaletteItem {
-        group: "Models",
-        label: "Browse Hugging Face Hub…".to_string(),
-        hint: "public models, no token".to_string(),
-        icon: "hub",
-        action: PaletteAction::Hf,
-    });
     if !streaming && ctx.platform.get_untracked() != "web" {
         items.push(PaletteItem {
             group: "Models",
@@ -135,9 +147,16 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
         });
     }
     items.push(PaletteItem {
+        group: "Models",
+        label: "Import providers…".to_string(),
+        hint: "OpenRouter, Groq, Gemini, free Pollinations".to_string(),
+        icon: "route",
+        action: PaletteAction::Providers,
+    });
+    items.push(PaletteItem {
         group: "Agent",
         label: "Agent settings…".to_string(),
-        hint: if settings.agent_enabled { "on · cloud model + local tools".to_string() } else { "off · workspace, file writes".to_string() },
+        hint: "always on · cloud model + local tools".to_string(),
         icon: "terminal",
         action: PaletteAction::Agent,
     });
@@ -175,8 +194,8 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
     });
     for (theme, label, icon) in [
         (ThemePref::System, "Theme: follow system", "monitor"),
-        (ThemePref::Light, "Theme: warm paper", "sun"),
-        (ThemePref::Dark, "Theme: near-black", "moon"),
+        (ThemePref::Light, "Theme: light", "sun"),
+        (ThemePref::Dark, "Theme: dark", "moon"),
     ] {
         items.push(PaletteItem {
             group: "Theme",
@@ -195,6 +214,26 @@ fn palette_items(ctx: AppCtx, raw_query: &str) -> Vec<PaletteItem> {
             action: PaletteAction::Target(Target::Auto),
         });
         for entry in &locals {
+            if !entry.builtin {
+                let route_ready = matches!(routes.get(&entry.id), Some(Some(_)));
+                items.push(PaletteItem {
+                    group: "Your models",
+                    label: format!("Use {} in cloud", entry.name),
+                    hint: if route_ready { "imported · cloud route ready" } else { "imported · cloud" }.to_string(),
+                    icon: "cloud",
+                    action: PaletteAction::ImportedCloud { id: entry.id.clone(), name: entry.name.clone() },
+                });
+                if entry.runnable {
+                    items.push(PaletteItem {
+                        group: "Your models",
+                        label: format!("Use {} locally", entry.name),
+                        hint: "imported · local".to_string(),
+                        icon: "chip",
+                        action: PaletteAction::ImportedLocal { id: entry.id.clone(), name: entry.name.clone() },
+                    });
+                }
+                continue;
+            }
             if !entry.runnable {
                 continue;
             }
@@ -238,7 +277,7 @@ fn provider_order_label(ctx: AppCtx) -> String {
         Some(cat) if !cat.providers.is_empty() => {
             cat.providers.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(" → ")
         }
-        _ => "Kilo Gateway → OVHcloud AI Endpoints → AI Horde".to_string(),
+        _ => "Nitrogen Cloud".to_string(),
     }
 }
 
@@ -248,9 +287,9 @@ fn run_palette_action(ctx: AppCtx, action: PaletteAction) {
             ctx.modal.set(Modal::None);
             new_thread(ctx);
         }
-        PaletteAction::Models => ctx.modal.set(Modal::Models),
-        PaletteAction::Hf => ctx.modal.set(Modal::Hf),
+        PaletteAction::Models => open_models(ctx, None),
         PaletteAction::Import => open_import(ctx, None, 0),
+        PaletteAction::Providers => ctx.modal.set(Modal::Providers),
         PaletteAction::Settings => ctx.modal.set(Modal::Settings),
         PaletteAction::Agent => ctx.modal.set(Modal::Agent),
         PaletteAction::Workforce => ctx.modal.set(Modal::Workforce),
@@ -274,6 +313,14 @@ fn run_palette_action(ctx: AppCtx, action: PaletteAction) {
             switch_to_local(ctx);
         }
         PaletteAction::Target(target) => set_target(ctx, target),
+        PaletteAction::ImportedCloud { id, name } => {
+            ctx.modal.set(Modal::None);
+            pick_imported_cloud(ctx, id, name);
+        }
+        PaletteAction::ImportedLocal { id, name } => {
+            ctx.modal.set(Modal::None);
+            pick_imported_local(ctx, id, name);
+        }
     }
 }
 
@@ -391,48 +438,21 @@ fn PaletteModal() -> impl IntoView {
 
 // ---------------------------------------------------------------- Model picker
 
+/// Hosted cloud routes and local models shown at the top of the main models modal.
 #[component]
-fn ModelsModal() -> impl IntoView {
+fn PickGroups(query: RwSignal<String>) -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
-    let query = RwSignal::new(String::new());
-
-    Effect::new(move |_| {
-        spawn_local(async {
-            bridge::sleep(30).await;
-            bridge::focus_by_id("models-search");
-        });
-    });
-
     view! {
-        <div class="modal wide" role="dialog" aria-modal="true" aria-label="Choose a model" on:click=|ev| ev.stop_propagation()>
-            <div class="modal-head">
-                <h1 class="modal-title">"Choose a model"</h1>
-                <button class="icon-btn" aria-label="Close model picker" on:click=move |_| close_modal(ctx)>
-                    <Icon name="close" size=16/>
-                </button>
-            </div>
-            <div class="modal-body">
-                {move || ctx.streaming.get().then(|| view! {
-                    <p class="modal-note">"A reply is streaming. Stop it before switching models."</p>
-                })}
-                <div class="search-row">
-                    <Icon name="search" size=14/>
-                    <input
-                        id="models-search"
-                        class="text-input"
-                        type="search"
-                        placeholder="Filter models, providers or “local”…"
-                        aria-label="Filter models"
-                        prop:value=move || query.get()
-                        on:input=move |ev| query.set(event_target_value(&ev))
-                    />
-                </div>
-                <div class="pick-list">
-                    {move || {
+        {move || ctx.streaming.get().then(|| view! {
+            <p class="modal-note">"A reply is streaming. Stop it before switching models."</p>
+        })}
+        <div class="pick-list">
+            {move || {
                         let q = query.get().trim().to_ascii_lowercase();
                         let target = ctx.settings.get().target;
                         let streaming = ctx.streaming.get();
                         let locals = ctx.local_models.get();
+                        let routes = ctx.imported_routes.get();
                         let catalog = ctx.catalog.get();
                         let loading = ctx.catalog_loading.get();
                         let catalog_error = ctx.catalog_error.get();
@@ -440,7 +460,7 @@ fn ModelsModal() -> impl IntoView {
 
                         let matches = |haystack: &str| q.is_empty() || haystack.to_ascii_lowercase().contains(&q);
 
-                        if matches("auto route free cloud pool") {
+                        if matches("auto route nitrogen cloud hugging face pool") {
                             let active = target == Target::Auto;
                             out.push(view! {
                                 <div class="pick-group">
@@ -454,14 +474,77 @@ fn ModelsModal() -> impl IntoView {
                             }.into_any());
                         }
 
+                        let imported_rows: Vec<AnyView> = locals
+                            .iter()
+                            .filter(|m| !m.builtin)
+                            .filter(|m| matches(&format!("{} {} imported cloud local", m.name, m.id)))
+                            .map(|entry| {
+                                let (local_active, cloud_active) = imported_mode_state(&target, &routes, &entry.id);
+                                let row_active = local_active || cloud_active;
+                                let checking = ctx.imported_checking.get();
+                                let this_checking = checking.as_deref() == Some(entry.id.as_str());
+                                let id = entry.id.clone();
+                                let name = entry.name.clone();
+                                let runnable = entry.runnable;
+                                let mut sub = format!("imported / {} / {}", entry.format.to_uppercase(), format_bytes(entry.size_bytes));
+                                if matches!(routes.get(&entry.id), Some(None)) {
+                                    sub.push_str(" / no cloud route now");
+                                }
+                                if !runnable {
+                                    sub.push_str(" / local not runnable");
+                                }
+                                let cloud_id = id.clone();
+                                let cloud_name = name.clone();
+                                let local_id = id.clone();
+                                let local_name = name.clone();
+                                let cloud_title = if this_checking { format!("Checking the cloud route for {name}…") } else { format!("Use {name} in cloud") };
+                                let local_title = if runnable { format!("Use {name} locally") } else { "Cannot run locally on this machine".to_string() };
+                                view! {
+                                    <div class=if row_active { "pick-row pick-row-imported active" } else { "pick-row pick-row-imported" }>
+                                        <span class="pick-main pick-name">{name.clone()}</span>
+                                        <span class="pick-sub">{sub}</span>
+                                        <span class="pick-modes">
+                                            <button
+                                                class=if cloud_active { "pick-mode-btn active" } else { "pick-mode-btn" }
+                                                aria-pressed=if cloud_active { "true" } else { "false" }
+                                                title=cloud_title
+                                                disabled=streaming || this_checking
+                                                on:click=move |_| pick_imported_cloud(ctx, cloud_id.clone(), cloud_name.clone())
+                                            >
+                                                <Icon name="cloud" size=12/><span>"Cloud"</span>
+                                            </button>
+                                            <button
+                                                class=if local_active { "pick-mode-btn active" } else { "pick-mode-btn" }
+                                                aria-pressed=if local_active { "true" } else { "false" }
+                                                title=local_title
+                                                disabled=streaming || !runnable
+                                                on:click=move |_| pick_imported_local(ctx, local_id.clone(), local_name.clone())
+                                            >
+                                                <Icon name="chip" size=12/><span>"Local"</span>
+                                            </button>
+                                        </span>
+                                    </div>
+                                }.into_any()
+                            })
+                            .collect();
+                        if !imported_rows.is_empty() {
+                            out.push(view! {
+                                <div class="pick-group">
+                                    <div class="group-head"><Icon name="chip" size=12/><span>"Your models"</span><span class="group-count">"cloud or local"</span></div>
+                                    <p class="group-note">"Your files stay on this computer. Cloud routes through Nitrogen Cloud to a pool host that shares the model, a hosted model with the same name, or the Hugging Face repo id. Local runs the file here with candle."</p>
+                                    {imported_rows}
+                                </div>
+                            }.into_any());
+                        }
+
                         let local_rows: Vec<AnyView> = locals
                             .iter()
-                            .filter(|m| matches(&format!("{} {} {}", m.name, m.id, if m.builtin { "builtin local" } else { "imported local" })))
+                            .filter(|m| m.builtin)
+                            .filter(|m| matches(&format!("{} {} builtin local", m.name, m.id)))
                             .map(|entry| {
                                 let is_active = matches!(&target, Target::Local { model } if model == &entry.id);
                                 let id = entry.id.clone();
-                                let origin = if entry.builtin { "built-in · downloads 101 MB on first run" } else { "imported" };
-                                let sub = format!("{origin} / {} / {}", entry.format.to_uppercase(), format_bytes(entry.size_bytes));
+                                let sub = format!("built-in · downloads 101 MB on first run / {} / {}", entry.format.to_uppercase(), format_bytes(entry.size_bytes));
                                 let disabled = streaming || !entry.runnable;
                                 view! {
                                     <button class=if is_active { "pick-row active" } else { "pick-row" } disabled=disabled on:click=move |_| set_target(ctx, Target::Local { model: id.clone() })>
@@ -501,6 +584,16 @@ fn ModelsModal() -> impl IntoView {
                                         let model_id = model.id.clone();
                                         let sub_parts: Vec<String> = {
                                             let mut parts = Vec::new();
+                                            if let Some(hosted) = model
+                                                .note
+                                                .as_deref()
+                                                .and_then(|note| note.strip_prefix("Via Nitrogen Cloud · "))
+                                                .and_then(|rest| rest.split(':').next())
+                                                .map(str::trim)
+                                                .filter(|name| !name.is_empty())
+                                            {
+                                                parts.push(format!("via {hosted}"));
+                                            }
                                             if let Some(ctx_len) = model.context_length {
                                                 parts.push(format!("{ctx_len} ctx"));
                                             }
@@ -512,7 +605,7 @@ fn ModelsModal() -> impl IntoView {
                                             }
                                             parts
                                         };
-                                        let sub = if sub_parts.is_empty() { "free".to_string() } else { format!("free / {}", sub_parts.join(" / ")) };
+                                        let sub = if sub_parts.is_empty() { "Nitrogen Cloud".to_string() } else { sub_parts.join(" / ") };
                                         view! {
                                             <button class=if is_active { "pick-row active" } else { "pick-row" } disabled=streaming on:click=move |_| set_target(ctx, Target::Cloud { provider: provider_id.clone(), model: model_id.clone() })>
                                                 <span class="pick-main">{model.id.clone()}</span>
@@ -563,21 +656,16 @@ fn ModelsModal() -> impl IntoView {
 
                         if out.is_empty() {
                             return view! {
-                                <div class="pick-empty">"No model matches that filter. Clear the filter or try a provider name."</div>
+                                <div class="pick-empty">"No hosted or local model matches that search. Hugging Face results are below."</div>
                             }.into_any();
                         }
                         out.collect_view().into_any()
-                    }}
-                </div>
-            </div>
-            <div class="modal-foot">
-                <span class="modal-foot-note">"Cloud models are served by free public routes. Local models run on this machine with candle."</span>
-            </div>
+            }}
         </div>
     }
 }
 
-// ---------------------------------------------------------------- Hugging Face Hub
+// ---------------------------------------------------------------- Hugging Face catalog
 
 #[derive(Clone, Copy)]
 struct HfSearchState {
@@ -589,25 +677,30 @@ struct HfSearchState {
     more_error: RwSignal<Option<String>>,
     searched: RwSignal<String>,
     searched_gguf: RwSignal<bool>,
+    seq: RwSignal<u64>,
 }
 
 impl HfSearchState {
     fn run(self, query: String, gguf_only: bool) {
-        if self.busy.get_untracked() || self.loading_more.get_untracked() {
-            return;
-        }
-        self.busy.set(true);
-        self.error.set(None);
-        self.more_error.set(None);
+        let seq = self.seq.get_untracked().wrapping_add(1);
+        self.seq.set(seq);
         self.searched.set(query.trim().to_string());
         self.searched_gguf.set(gguf_only);
+        self.busy.set(true);
+        self.loading_more.set(false);
+        self.error.set(None);
+        self.more_error.set(None);
         spawn_local(async move {
-            match call::<HfSearchPage>(
+            let result = call::<HfSearchPage>(
                 "hf_search",
                 json!({ "query": query, "gguf_only": gguf_only, "limit": 100, "cursor": serde_json::Value::Null }),
             )
-            .await
-            {
+            .await;
+            // A newer search may have started while this one was in flight.
+            if self.seq.get_untracked() != seq {
+                return;
+            }
+            match result {
                 Ok(page) => {
                     self.results.set(Some(page.items));
                     self.next_cursor.set(page.next_cursor);
@@ -630,17 +723,22 @@ impl HfSearchState {
         let Some(cursor) = self.next_cursor.get_untracked() else {
             return;
         };
-        self.loading_more.set(true);
-        self.more_error.set(None);
+        let seq = self.seq.get_untracked();
         let query = self.searched.get_untracked();
         let gguf_only = self.searched_gguf.get_untracked();
+        self.loading_more.set(true);
+        self.more_error.set(None);
         spawn_local(async move {
-            match call::<HfSearchPage>(
+            let result = call::<HfSearchPage>(
                 "hf_search",
                 json!({ "query": query, "gguf_only": gguf_only, "limit": 100, "cursor": cursor }),
             )
-            .await
-            {
+            .await;
+            if self.seq.get_untracked() != seq {
+                self.loading_more.set(false);
+                return;
+            }
+            match result {
                 Ok(page) => {
                     let HfSearchPage { items: new_items, next_cursor: new_cursor } = page;
                     let mut items = self.results.get_untracked().unwrap_or_default();
@@ -656,10 +754,12 @@ impl HfSearchState {
     }
 }
 
+/// The main models modal: the live public Hugging Face catalog, hosted cloud and local
+/// models in one searchable list, with repo details in the same panel.
 #[component]
-fn HfModal() -> impl IntoView {
+fn ModelsModal() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
-    let query = RwSignal::new(String::new());
+    let query = ctx.models_query;
     let gguf_only = RwSignal::new(false);
     let results: RwSignal<Option<Vec<HfModelSummary>>> = RwSignal::new(None);
     let next_cursor: RwSignal<Option<String>> = RwSignal::new(None);
@@ -669,6 +769,7 @@ fn HfModal() -> impl IntoView {
     let more_error: RwSignal<Option<String>> = RwSignal::new(None);
     let searched = RwSignal::new(String::new());
     let searched_gguf = RwSignal::new(false);
+    let seq = RwSignal::new(0u64);
 
     let search = HfSearchState {
         results,
@@ -679,6 +780,7 @@ fn HfModal() -> impl IntoView {
         more_error,
         searched,
         searched_gguf,
+        seq,
     };
     let run_search = move |query: String, gguf: bool| search.run(query, gguf);
     let load_more = move || search.load_more();
@@ -692,10 +794,23 @@ fn HfModal() -> impl IntoView {
     let detail_view = RwSignal::new(false);
 
     Effect::new(move |_| {
-        run_search(String::new(), false);
         spawn_local(async {
             bridge::sleep(30).await;
-            bridge::focus_by_id("hf-query");
+            bridge::focus_by_id("models-search");
+        });
+    });
+    // The main search box filters hosted models at once and searches the public Hugging Face
+    // catalog after a short pause. Enter or the Search button runs the search immediately.
+    Effect::new(move |_| {
+        let text = query.get();
+        let immediate = text.trim().is_empty();
+        spawn_local(async move {
+            if !immediate {
+                bridge::sleep(300).await;
+            }
+            if query.get_untracked() == text {
+                search.run(text, gguf_only.get_untracked());
+            }
         });
     });
 
@@ -716,10 +831,10 @@ fn HfModal() -> impl IntoView {
     };
 
     view! {
-        <div class="modal wide" role="dialog" aria-modal="true" aria-label="Hugging Face Hub" on:click=|ev| ev.stop_propagation()>
+        <div class="modal wide models-modal" role="dialog" aria-modal="true" aria-label="Choose a model" on:click=|ev| ev.stop_propagation()>
             <div class="modal-head">
-                <h1 class="modal-title">"Hugging Face Hub"</h1>
-                <button class="icon-btn" aria-label="Close Hugging Face browser" on:click=move |_| close_modal(ctx)>
+                <h1 class="modal-title">{move || if detail_view.get() { "Model details" } else { "Choose a model" }}</h1>
+                <button class="icon-btn" aria-label="Close model picker" on:click=move |_| close_modal(ctx)>
                     <Icon name="close" size=16/>
                 </button>
             </div>
@@ -732,11 +847,11 @@ fn HfModal() -> impl IntoView {
                                     <div class="search-row">
                                         <Icon name="search" size=14/>
                                         <input
-                                            id="hf-query"
+                                            id="models-search"
                                             class="text-input"
                                             type="search"
-                                            placeholder="Search the live catalog by name, owner or keyword…"
-                                            aria-label="Search Hugging Face models"
+                                            placeholder="Search cloud, local and Hugging Face models…"
+                                            aria-label="Search models"
                                             prop:value=move || query.get()
                                             on:input=move |ev| query.set(event_target_value(&ev))
                                             on:keydown=move |ev| {
@@ -750,31 +865,41 @@ fn HfModal() -> impl IntoView {
                                             class="icon-btn hf-refresh"
                                             type="button"
                                             aria-label="Refresh Hugging Face results"
-                                            title="Refresh live results"
+                                            title="Refresh live Hugging Face results"
                                             disabled=move || busy.get() || loading_more.get()
                                             on:click=move |_| run_search(query.get_untracked(), gguf_only.get_untracked())
                                         >
                                             <Icon name="refresh" size=14/>
                                         </button>
                                     </div>
-                                    <div class="hf-controls">
+                                    <p class="hf-hint">"The public Hugging Face catalog is searched as you type; search needs no token. Cloud and local models are in the same list; typing filters both. Non-chat models are marked and cannot be selected for chat. Hugging Face Inference Providers needs a Hugging Face token from HF_TOKEN or your Hugging Face login. The free Spaces route, imported providers, and local models use their own route or key."</p>
+                                </div>
+                                <div class="hf-order-pick" style:order=move || if query.get().trim().is_empty() { "2" } else { "1" }>
+                                    <PickGroups query=query/>
+                                </div>
+                                <div class="hf-list" style:order=move || if query.get().trim().is_empty() { "1" } else { "2" }>
+                                    <div class="group-head hf-head">
+                                        <span>"Hugging Face · all public models"</span>
+                                        <span class="group-count">{move || results.get().map(|items| format!("{} shown", items.len())).unwrap_or_default()}</span>
+                                    </div>
+                                    <div class="hf-controls-inline">
                                         <label class="check">
                                             <input
                                                 type="checkbox"
                                                 prop:checked=move || gguf_only.get()
-                                                on:change=move |ev| gguf_only.set(event_target_checked(&ev))
+                                                on:change=move |ev| {
+                                                    gguf_only.set(event_target_checked(&ev));
+                                                    run_search(query.get_untracked(), gguf_only.get_untracked());
+                                                }
                                             />
                                             <span>"GGUF only"</span>
                                         </label>
                                         <button
-                                            class="btn btn-primary"
+                                            class="btn"
                                             disabled=move || busy.get() || loading_more.get()
                                             on:click=move |_| run_search(query.get_untracked(), gguf_only.get_untracked())
-                                        >"Search"</button>
+                                        >"Search Hugging Face"</button>
                                     </div>
-                                    <p class="hf-hint">"Public Hub API, no token. Searches the entire live public model catalog, not only text generation. Check GGUF only to find repos that usually run in-process."</p>
-                                </div>
-                                <div class="hf-list">
                                     {move || {
                                         if busy.get() {
                                             return view! {
@@ -809,6 +934,7 @@ fn HfModal() -> impl IntoView {
                                         let rows = items.into_iter().map(|item| {
                                             let repo = item.id.clone();
                                             let is_gguf = item.id.to_ascii_lowercase().contains("gguf") || item.tags.iter().any(|t| t.eq_ignore_ascii_case("gguf"));
+                                            let is_not_chat = item.pipeline_tag.as_deref().map(is_non_chat_pipeline).unwrap_or(false);
                                             let meta = format!(
                                                 "{} downloads / {} likes{}",
                                                 format_count(item.downloads),
@@ -820,6 +946,7 @@ fn HfModal() -> impl IntoView {
                                                     <div class="hf-item-top">
                                                         <span class="hf-id">{item.id.clone()}</span>
                                                         {is_gguf.then(|| view! { <span class="tag">"GGUF"</span> })}
+                                                        {is_not_chat.then(|| view! { <span class="tag tag-gated">"not chat"</span> })}
                                                         {item.gated.then(|| view! { <span class="tag tag-gated">"gated"</span> })}
                                                     </div>
                                                     <div class="hf-meta">{meta}</div>
@@ -875,6 +1002,97 @@ fn HfModal() -> impl IntoView {
                     let Some(res) = detail.get() else {
                         return view! { <div class="pick-loading">"No repository selected."</div> }.into_any();
                     };
+                    // Cloud and Auto stay cloud: Local actions are offered only in Local mode.
+                    let local_mode = ctx.settings.get().target.is_local();
+                    let web = ctx.platform.get_untracked() == "web";
+                    let chat_capable = res.chat_capable;
+                    let pipeline_tag = res.pipeline_tag.clone().unwrap_or_default();
+                    let non_chat_note: Option<String> = if chat_capable {
+                        None
+                    } else {
+                        let kind = if res.embedding_model { "an embedding model" } else { "not a chat model" };
+                        let detail = if pipeline_tag.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (pipeline: {pipeline_tag})")
+                        };
+                        Some(format!(
+                            "This repository is {kind}{detail}. It cannot write chat replies. Nitrogen Cloud and Local mode only hold chat conversations, so it cannot be used here. Choose a text-generation model instead."
+                        ))
+                    };
+                    let local_actions: AnyView = if !chat_capable {
+                        ().into_any()
+                    } else if local_mode {
+                        let repo_for_local = repo.clone();
+                        let repo_for_import = repo.clone();
+                        let can_run_local = res.can_run_local;
+                        let gated = res.gated;
+                        view! {
+                            {can_run_local.then(|| {
+                                let repo_for_local = repo_for_local.clone();
+                                view! {
+                                <div class="detail-actions">
+                                    <button
+                                        class="btn btn-primary"
+                                        disabled=move || register_busy.get() || ctx.streaming.get()
+                                        on:click=move |_| {
+                                            if ctx.streaming.get_untracked() {
+                                                show_notice(ctx, "Stop the reply before switching models.");
+                                                return;
+                                            }
+                                            register_busy.set(true);
+                                            register_error.set(None);
+                                            let repo_id = repo_for_local.clone();
+                                            spawn_local(async move {
+                                                match call::<ImportResult>("hf_run_local", json!({ "repo_id": repo_id })).await {
+                                                    Ok(result) => {
+                                                        register_busy.set(false);
+                                                        apply_import_result(ctx, result, true);
+                                                    }
+                                                    Err(err) => {
+                                                        register_busy.set(false);
+                                                        register_error.set(Some(err));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    >
+                                        <Icon name="chip" size=14/>
+                                        <span>{move || if register_busy.get() { "Registering…" } else { "Run locally in-process" }}</span>
+                                    </button>
+                                </div>
+                                }
+                            })}
+                            {(!can_run_local && !gated && !web).then(|| {
+                                let repo_for_import = repo_for_import.clone();
+                                view! {
+                                    <div class="detail-actions">
+                                        <button class="btn" disabled=move || ctx.streaming.get() on:click=move |_| open_import_with_repo(ctx, &repo_for_import)>
+                                            <Icon name="import" size=14/><span>"Import with a tokenizer…"</span>
+                                        </button>
+                                    </div>
+                                }
+                            })}
+                            {move || register_busy.get().then(|| view! {
+                                <div class="pick-loading" role="status"><span class="pulse-dot"></span><span>"Validating repository headers and tokenizer…"</span></div>
+                            })}
+                            {move || register_error.get().map(|err| view! {
+                                <p class="form-error">{format!("Could not register this model: {err}")}</p>
+                            })}
+                            <p class="inst-note">"Local runs download weights on the first message and cache them in your app data folder. No weights are downloaded by inspecting a repo."</p>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <p class="detail-note">"Local runs happen in Local mode only. Cloud mode never uploads local files. To run a supported repository on this machine, choose a local model and switch to Local mode."</p>
+                            {(!web).then(|| view! {
+                                <div class="detail-actions">
+                                    <button class="btn" on:click=move |_| { detail_view.set(false); detail.set(None); inspect_error.set(None); register_error.set(None); }>
+                                        <Icon name="arrow-left" size=14/><span>"Back to models"</span>
+                                    </button>
+                                </div>
+                            })}
+                        }.into_any()
+                    };
                     view! {
                         <div class="hf-detail">
                             <button class="btn btn-quiet btn-small" on:click=move |_| { detail_view.set(false); detail.set(None); inspect_error.set(None); register_error.set(None); }>
@@ -897,19 +1115,29 @@ fn HfModal() -> impl IntoView {
                                 view! { <div class="tag-row">{tags}</div> }
                             })}
                             {res.gated.then(|| view! {
-                                <p class="modal-note"><Icon name="warning" size=13/>" This repository is gated on Hugging Face. Local downloads are disabled and Nitrogen never asks for a token."</p>
+                                <p class="modal-note"><Icon name="warning" size=13/>" This repository is gated on Hugging Face. Local mode downloads are disabled and Nitrogen never asks for a token."</p>
+                            })}
+                            {non_chat_note.clone().map(|note| view! {
+                                <p class="modal-note"><Icon name="warning" size=13/>" " {note}</p>
                             })}
                             <div class="detail-section">
-                                <h2 class="detail-label">"Cloud availability"</h2>
-                                {match res.cloud_match.clone() {
+                                <h2 class="detail-label">"Cloud mode"</h2>
+                                {if !chat_capable {
+                                    view! { <p class="detail-note">"Not available for chat. This repository cannot write chat replies, so no cloud chat route can use it."</p> }.into_any()
+                                } else { match res.cloud_match.clone() {
                                     Some(m) => {
                                         let target = Target::Cloud { provider: m.provider.clone(), model: m.model.clone() };
                                         let provider = m.provider_name.clone();
                                         let model = m.model.clone();
+                                        let note = if m.provider == "nitrogen-cloud" {
+                                            format!("Cloud mode sends this repository name to Nitrogen Cloud as {model}. The gateway asks Hugging Face Inference Providers to run it. Hugging Face needs a token: set HF_TOKEN on this computer or log in with `hf auth login`. If Hugging Face does not serve this repository, Nitrogen shows the gateway's error.")
+                                        } else {
+                                            format!("Cloud mode uses {provider} as {model}; nothing from this machine is uploaded.")
+                                        };
                                         view! {
-                                            <p class="detail-note">{format!("A live free cloud route hosts this model on {provider} as {model}. Cloud mode uses that hosted copy; nothing is uploaded.")}</p>
+                                            <p class="detail-note">{note}</p>
                                             <div class="detail-actions">
-                                                <button class="btn btn-primary" disabled=move || ctx.streaming.get() on:click=move |_| set_target(ctx, target.clone())>
+                                                <button class=if local_mode { "btn" } else { "btn btn-primary" } disabled=move || ctx.streaming.get() on:click=move |_| set_target(ctx, target.clone())>
                                                     <Icon name="cloud" size=14/><span>{format!("Use on {provider}")}</span>
                                                 </button>
                                             </div>
@@ -917,77 +1145,27 @@ fn HfModal() -> impl IntoView {
                                     }
                                     None => {
                                         let note = if ctx.platform.get_untracked() == "web" {
-                                            "No live keyless cloud provider currently lists a matching hosted model. This hosted web build uses cloud routes only; local running is in the desktop app."
+                                            "No cloud gateway is available to check this repository. This hosted web build uses cloud routes only; local running is in the desktop app."
+                                        } else if local_mode {
+                                            "No cloud gateway is available to check this repository. You can run this model in Local mode below if its format is supported."
                                         } else {
-                                            "No live keyless cloud provider currently lists a matching hosted model. Cloud providers only serve their own catalog and never receive local files; you can still run this model in-process on this machine if the format is supported."
+                                            "No cloud gateway is available to check this repository. Choose a local model below to switch to Local mode and run it on this machine if its format is supported."
                                         };
                                         view! { <p class="detail-note">{note}</p> }.into_any()
                                     },
-                                }}
+                                }}}
                             </div>
                             <div class="detail-section">
-                                <h2 class="detail-label">"Local fallback · in-process"</h2>
+                                <h2 class="detail-label">"Local mode · in-process"</h2>
                                 <p class="detail-note">{if res.local_note.trim().is_empty() { "The local runner checks the files and tokenizer before running.".to_string() } else { res.local_note.clone() }}</p>
-                                {res.can_run_local.then(|| {
-                                    let repo_for_local = repo.clone();
-                                    view! {
-                                    <div class="detail-actions">
-                                        <button
-                                            class="btn btn-primary"
-                                            disabled=move || register_busy.get() || ctx.streaming.get()
-                                            on:click=move |_| {
-                                                if ctx.streaming.get_untracked() {
-                                                    show_notice(ctx, "Stop the reply before switching models.");
-                                                    return;
-                                                }
-                                                register_busy.set(true);
-                                                register_error.set(None);
-                                                let repo_id = repo_for_local.clone();
-                                                spawn_local(async move {
-                                                    match call::<ImportResult>("hf_run_local", json!({ "repo_id": repo_id })).await {
-                                                        Ok(result) => {
-                                                            register_busy.set(false);
-                                                            let name = result.model.name.clone();
-                                                            apply_import_result(ctx, result, format!("Registered “{name}” for local running. Weights download on the first local message."), true);
-                                                        }
-                                                        Err(err) => {
-                                                            register_busy.set(false);
-                                                            register_error.set(Some(err));
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        >
-                                            <Icon name="chip" size=14/>
-                                            <span>{move || if register_busy.get() { "Registering…" } else { "Run locally in-process" }}</span>
-                                        </button>
-                                    </div>
-                                    }
-                                })}
-                                {(!res.can_run_local && !res.gated && ctx.platform.get_untracked() != "web").then(|| {
-                                    let repo_for_import = repo.clone();
-                                    view! {
-                                        <div class="detail-actions">
-                                            <button class="btn" disabled=move || ctx.streaming.get() on:click=move |_| open_import_with_repo(ctx, &repo_for_import)>
-                                                <Icon name="import" size=14/><span>"Import with a tokenizer…"</span>
-                                            </button>
-                                        </div>
-                                    }
-                                })}
-                                {move || register_busy.get().then(|| view! {
-                                    <div class="pick-loading" role="status"><span class="pulse-dot"></span><span>"Validating repository headers and tokenizer…"</span></div>
-                                })}
-                                {move || register_error.get().map(|err| view! {
-                                    <p class="form-error">{format!("Could not register this model: {err}")}</p>
-                                })}
-                                <p class="inst-note">"Local runs download weights on the first message and cache them in your app data folder. No weights are downloaded by inspecting a repo."</p>
+                                {local_actions}
                             </div>
                         </div>
                     }.into_any()
                 }}
             </div>
             <div class="modal-foot">
-                <span class="modal-foot-note">"Hugging Face Hub is a public model index. Nitrogen reads it anonymously; no token is stored or requested."</span>
+                <span class="modal-foot-note">"Hugging Face is a public model index. Nitrogen browses it without a token and stores none. Cloud mode sends chat-capable repo ids through Nitrogen Cloud to Hugging Face Inference Providers using HF_TOKEN or your Hugging Face login. Local mode runs supported weights in-process."</span>
             </div>
         </div>
     }
@@ -1012,19 +1190,18 @@ fn ImportModal() -> impl IntoView {
         }
         ctx.import_busy.set(true);
         ctx.import_error.set(None);
-        let resolve_cloud = !matches!(ctx.settings.get_untracked().target, Target::Local { .. });
         spawn_local(async move {
             let tokenizer_value = if tokenizer.is_empty() { serde_json::Value::Null } else { json!(tokenizer) };
+            // The model joins the models list; its row has Cloud and Local buttons. No catalog lookup here.
             match call::<ImportResult>(
                 "import_model",
-                json!({ "name": name, "source": source, "tokenizer": tokenizer_value, "resolve_cloud": resolve_cloud }),
+                json!({ "name": name, "source": source, "tokenizer": tokenizer_value }),
             )
             .await
             {
                 Ok(result) => {
                     ctx.import_busy.set(false);
-                    let model_name = result.model.name.clone();
-                    apply_import_result(ctx, result, format!("Added “{model_name}”. It will run locally on your next message."), false);
+                    apply_import_result(ctx, result, false);
                 }
                 Err(err) => {
                     ctx.import_busy.set(false);
@@ -1043,7 +1220,7 @@ fn ImportModal() -> impl IntoView {
                 </button>
             </div>
             <div class="modal-body">
-                <p class="modal-lede">"Register a GGUF or safetensors model from this machine or a public Hugging Face repo. Local mode runs it in-process with candle. Cloud mode routes to a matching hosted copy when a live provider has one; local files are never uploaded."</p>
+                <p class="modal-lede">"Register a GGUF or safetensors model from this machine or a public Hugging Face repo. It joins the models list like any other model, with Cloud and Local buttons on its row. Cloud sends chat to Nitrogen Cloud: a pool host that shares the model runs the shared file (your own file when this app is the host), a hosted model with the same name runs the hosted copy, or a Hugging Face repo id goes to Hugging Face Inference Providers. Local runs the file here in-process with candle (plain chat, no agent tools). Local files are never uploaded."</p>
                 {move || (ctx.import_dropped_count.get() > 1).then(|| view! {
                     <p class="modal-note">{format!("{} files were dropped. Only the first supported file is used.", ctx.import_dropped_count.get())}</p>
                 })}
@@ -1097,7 +1274,7 @@ fn ImportModal() -> impl IntoView {
                     <div class="pick-loading" role="status"><span class="pulse-dot"></span><span>"Validating file headers, architecture and tokenizer…"</span></div>
                 })}
                 <div class="info-note">
-                    "GGUF: single-file checkpoints with llama or qwen2 architecture (no split shards, no mmproj). Safetensors: Llama-architecture checkpoints with a config.json and tokenizer.json. Your local files never leave this machine; cloud mode only uses a provider's own hosted copy of a matching model."
+                    "GGUF: single-file checkpoints with llama or qwen2 architecture (no split shards, no mmproj). Safetensors: Llama-architecture checkpoints with a config.json and tokenizer.json. Your local files never leave this machine. In the cloud, Nitrogen Cloud routes the Hugging Face repo id you imported, a pool host that shares this model (the host runs the file it shares), or a hosted model with the same name; Nitrogen Cloud never uploads a local file."
                 </div>
                 <div class="modal-actions">
                     <button class="btn btn-quiet" disabled=move || ctx.import_busy.get() on:click=move |_| close_modal(ctx)>"Cancel"</button>
@@ -1117,18 +1294,6 @@ fn ImportModal() -> impl IntoView {
 fn AgentModal() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
     let workspace = RwSignal::new(ctx.settings.get_untracked().agent_workspace.unwrap_or_default());
-    let toggle_agent = move |_| {
-        if ctx.streaming.get_untracked() {
-            return;
-        }
-        if ctx.settings.get_untracked().target.is_local() {
-            show_notice(ctx, "Agent mode needs a cloud model. Switch to Auto route or a cloud model first.");
-            return;
-        }
-        let next = !ctx.settings.get_untracked().agent_enabled;
-        ctx.settings.update(|s| s.agent_enabled = next);
-        save_settings_now(ctx);
-    };
     let update_workspace = move |ev| {
         let raw = event_target_value(&ev);
         workspace.set(raw.clone());
@@ -1181,27 +1346,9 @@ fn AgentModal() -> impl IntoView {
                 </button>
             </div>
             <div class="modal-body">
-                <p class="modal-lede">"Agent mode runs a cloud model that can use tools on this computer inside a workspace you choose, plus skills and Composio integrations. Individual mode uses one agent; Workforce mode lets the same selected model act as a lead and delegate to role subagents. It never downloads a model; local models stay plain chat without tools."
+                <p class="modal-lede">"Agent mode is always on. A cloud model can use tools on this computer inside a workspace you choose, plus skills and Composio integrations. Individual mode uses one agent; Workforce mode lets the same selected model act as a lead and delegate to role subagents. It never downloads a model; local models run plain chat without tools."
                 </p>
-                <section class="settings-section">
-                    <div class="switch-row">
-                        <span class="switch-label">"Enable Agent mode"</span>
-                        <button
-                            class="switch"
-                            role="switch"
-                            aria-label="Enable Agent mode"
-                            aria-checked=move || if ctx.settings.get().agent_enabled { "true" } else { "false" }
-                            disabled=move || ctx.streaming.get() || ctx.settings.get().target.is_local()
-                            on:click=toggle_agent
-                        >
-                            <span class="knob"></span>
-                        </button>
-                    </div>
-                    {move || ctx.settings.get().target.is_local().then(|| view! {
-                        <p class="form-error">"Agent mode needs a cloud model. Switch to Auto route or a cloud model in the model picker first. Local models cannot run agent tools."</p>
-                    })}
-                    <p class="form-help">"Cloud model, local tools. The model provider sees your prompt and the tool results it needs; file tools only reach inside the workspace folder below."</p>
-                </section>
+                <p class="form-help">"Cloud model, local tools. The model host receives your prompt and the tool results it needs; file tools only reach inside the workspace folder below."</p>
 
                 <section class="settings-section">
                     <h2 class="detail-label">"Agent mode"</h2>
@@ -2086,13 +2233,29 @@ fn SettingsModal() -> impl IntoView {
                             }
                         }).collect_view()}
                     </div>
-                    <p class="form-help">"Follow system respects the OS light or dark setting as it changes. Both themes use one signal accent."</p>
+                    <p class="form-help">"Follow system respects the OS light or dark setting as it changes. Colours and fonts follow OpenCode."</p>
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Agent"</h2>
+                    <p class="form-help">"Agent mode is always on for cloud models. It lets the model use workspace tools, skills and Composio integrations."</p>
+                    <div style="margin-top:10px">
+                        <button class="btn" disabled=move || ctx.streaming.get() on:click=move |_| ctx.modal.set(Modal::Agent)>"Agent settings…"</button>
+                    </div>
+                </section>
+
+                <section class="settings-section">
+                    <h2 class="detail-label">"Providers"</h2>
+                    <p class="form-help">"Import OpenRouter, Groq, Google Gemini, Together, DeepSeek, Mistral, xAI, OpenAI, Fireworks, or the free Pollinations tier. Imported models then appear in the model list and route through Nitrogen Cloud."</p>
+                    <div style="margin-top:10px">
+                        <button class="btn" on:click=move |_| ctx.modal.set(Modal::Providers)>"Import providers…"</button>
+                    </div>
                 </section>
 
                 <section class="settings-section">
                     <h2 class="detail-label">"Local data"</h2>
                     <p class="detail-note">{move || if ctx.platform.get() == "web" {
-                        "Chats and settings stay in this browser on this device (IndexedDB). Only your prompts and conversation go to the free cloud provider that answers them."
+                        "Chats and settings stay in this browser on this device (IndexedDB). Only your prompts and conversation go to the model host that answers them."
                     } else {
                         "Chats, settings, the model registry and downloaded weights are plain files in your OS app data folder:"
                     }}</p>
@@ -2130,7 +2293,7 @@ fn SettingsModal() -> impl IntoView {
                     <h2 class="detail-label">"Keyboard"</h2>
                     <div class="shortcut-list">
                         <div class="shortcut-row"><kbd>{move || mod_key_hint(ctx, "K")}</kbd><span>"Open the command palette"</span></div>
-                        <div class="shortcut-row"><kbd>{move || mod_key_hint(ctx, "N")}</kbd><span>"Start a new thread"</span></div>
+                        <div class="shortcut-row"><kbd>{move || mod_key_hint(ctx, "N")}</kbd><span>"Start a new session"</span></div>
                         <div class="shortcut-row"><kbd>"Enter"</kbd><span>"Send the message"</span></div>
                         <div class="shortcut-row"><kbd>"Shift+Enter"</kbd><span>"New line in the message"</span></div>
                         <div class="shortcut-row"><kbd>"Esc"</kbd><span>"Close a dialog"</span></div>
@@ -2145,12 +2308,12 @@ fn SettingsModal() -> impl IntoView {
                     <p class="detail-note">
                         {move || if ctx.platform.get() == "web" {
                             format!(
-                                "Nitrogen {} on the web. Cloud routes are free anonymous public services; their operators set rate limits, queues and context windows. Nitrogen adds no quota, no app-side output cap and no history truncation. Local inference, imports and the localhost endpoint run in the desktop app.",
+                                "Nitrogen {} on the web. Nitrogen Cloud serves Hugging Face models through Hugging Face Inference Providers with your Hugging Face token, a free Hugging Face Spaces quota, providers you import, and self-imported models shared in the Nitrogen pool. Each provider sets its own limits. Nitrogen adds no quota, no app-side output cap and no history truncation. Local inference, imports and the localhost endpoint run in the desktop app.",
                                 ctx.version.get()
                             )
                         } else {
                             format!(
-                                "Nitrogen {} on {}. Cloud routes are free anonymous public services; their operators set rate limits and queues. Nitrogen adds no quota, metering, account or telemetry. Local inference uses candle 0.11 in-process on {}.",
+                                "Nitrogen {} on {}. Nitrogen Cloud serves Hugging Face models through Hugging Face Inference Providers with your Hugging Face token, a free Hugging Face Spaces quota, providers you import, and self-imported models shared in the Nitrogen pool. Each provider sets its limits. Nitrogen adds no quota, metering or telemetry. Local inference uses candle 0.11 in-process on {}.",
                                 ctx.version.get(),
                                 ctx.platform.get(),
                                 ctx.device_name.get()

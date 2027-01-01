@@ -659,7 +659,7 @@ pub async fn run_agent(
 ) -> Result<(), ChatError> {
     if matches!(target, Target::Local { .. }) {
         return Err(invalid_error(
-            "Agent mode needs a cloud model. Pick Auto route or a cloud model, or turn Agent off to chat with a local model. No local model was loaded or downloaded.",
+            "Agent tools need a cloud model. Pick Auto route or a Hugging Face model in the model list; the local engine runs plain chat without tools.",
         ));
     }
     let has_user = request.messages.iter().any(|m| m.role == Role::User && !m.content.trim().is_empty());
@@ -815,7 +815,7 @@ pub async fn run_agent(
                 };
                 return Err(ChatError {
                     kind,
-                    message: format!("All {} free cloud routes failed. {summary}", attempts.len()),
+                    message: format!("All {} cloud routes failed. {summary}", attempts.len()),
                     attempts,
                     can_run_local: false,
                 });

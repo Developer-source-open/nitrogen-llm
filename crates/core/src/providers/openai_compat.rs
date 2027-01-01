@@ -11,15 +11,12 @@ use crate::error::CoreError;
 use crate::types::{ChatMessage, ChatRequest, Role, StreamEvent, ToolCall, Usage};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(75);
+// The free Hugging Face Spaces route in Nitrogen Cloud can wait up to 180 seconds for
+// its Space job before it answers, so wait a little longer for those responses.
+const HFSPACE_SEND_TIMEOUT: Duration = Duration::from_secs(195);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const NON_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 const ERROR_BODY_CHARS: usize = 600;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QueueComments {
-    None,
-    AiHorde,
-}
 
 pub fn http_client() -> Result<Client, CoreError> {
     Client::builder()
@@ -362,7 +359,6 @@ async fn handle_sse_line(
     line: &str,
     provider_id: &str,
     provider_name: &str,
-    queue_comments: QueueComments,
     tx: &mpsc::Sender<StreamEvent>,
     cancel: &CancellationToken,
     acc: &mut Accum,
@@ -371,21 +367,8 @@ async fn handle_sse_line(
     if line.is_empty() {
         return Ok(false);
     }
-    if let Some(comment) = line.strip_prefix(':') {
-        if queue_comments == QueueComments::AiHorde {
-            let mut position = None;
-            let mut eta = None;
-            for token in comment.split_whitespace() {
-                if let Some(v) = token.strip_prefix("queue_position=") {
-                    position = v.parse::<u32>().ok();
-                } else if let Some(v) = token.strip_prefix("wait_time=") {
-                    eta = v.parse::<u32>().ok();
-                }
-            }
-            if let Some(position) = position {
-                emit(tx, cancel, StreamEvent::Queue { position, eta_secs: eta }).await?;
-            }
-        }
+    // SSE comment keep-alives carry no model output.
+    if line.starts_with(':') {
         return Ok(false);
     }
     let Some(data) = line.strip_prefix("data:") else {
@@ -451,11 +434,11 @@ pub async fn stream_chat(
     client: &Client,
     url: &str,
     bearer: Option<&str>,
+    headers: &[(&str, &str)],
     provider_id: &str,
     provider_name: &str,
     model_hint: &str,
     body: Value,
-    queue_comments: QueueComments,
     tx: mpsc::Sender<StreamEvent>,
     cancel: CancellationToken,
 ) -> Result<(), CoreError> {
@@ -467,10 +450,14 @@ pub async fn stream_chat(
     if let Some(key) = bearer {
         request = request.bearer_auth(key);
     }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let send_timeout = if model_hint.starts_with("hfspace:") { HFSPACE_SEND_TIMEOUT } else { SEND_TIMEOUT };
     let response = tokio::select! {
         _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-        result = tokio::time::timeout(SEND_TIMEOUT, request.send()) => match result {
-            Err(_) => return Err(CoreError::Timeout { provider: provider_name.to_string(), message: "no response headers within 75 seconds".to_string() }),
+        result = tokio::time::timeout(send_timeout, request.send()) => match result {
+            Err(_) => return Err(CoreError::Timeout { provider: provider_name.to_string(), message: format!("no response headers within {} seconds", send_timeout.as_secs()) }),
             Ok(Err(err)) => return Err(network_error(provider_name, err)),
             Ok(Ok(response)) => response,
         }
@@ -516,7 +503,7 @@ pub async fn stream_chat(
             while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
                 let raw: Vec<u8> = buffer.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&raw[..raw.len().saturating_sub(1)]);
-                if handle_sse_line(&line, provider_id, provider_name, queue_comments, &tx, &cancel, &mut acc).await? {
+                if handle_sse_line(&line, provider_id, provider_name, &tx, &cancel, &mut acc).await? {
                     done = true;
                     break;
                 }
@@ -527,7 +514,7 @@ pub async fn stream_chat(
             if eof {
                 if !buffer.is_empty() {
                     let line = String::from_utf8_lossy(&buffer);
-                    handle_sse_line(&line, provider_id, provider_name, queue_comments, &tx, &cancel, &mut acc).await?;
+                    handle_sse_line(&line, provider_id, provider_name, &tx, &cancel, &mut acc).await?;
                 }
                 break;
             }
@@ -552,10 +539,19 @@ pub async fn stream_chat(
     Ok(())
 }
 
-pub async fn fetch_json(client: &Client, url: &str, bearer: Option<&str>, provider_name: &str) -> Result<Value, CoreError> {
+pub async fn fetch_json(
+    client: &Client,
+    url: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, &str)],
+    provider_name: &str,
+) -> Result<Value, CoreError> {
     let mut request = client.get(url).header(ACCEPT, "application/json");
     if let Some(key) = bearer {
         request = request.bearer_auth(key);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
     let response = tokio::time::timeout(Duration::from_secs(25), request.send())
         .await

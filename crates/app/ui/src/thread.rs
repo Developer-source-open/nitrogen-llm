@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use nitrogen_types::{AgentMode, ChatError, ChatMessage, Role, Target};
+use nitrogen_types::{AgentMode, ChatError, ChatMessage, Role};
 use wasm_bindgen::JsCast;
 
 use crate::bridge;
@@ -89,7 +89,7 @@ fn TopBar() -> impl IntoView {
             <div class="topbar-title" title=move || ctx.active_chat.get().title>
                 {move || {
                     let title = ctx.active_chat.get().title;
-                    if title.trim().is_empty() { "New thread".to_string() } else { title }
+                    if title.trim().is_empty() { "New session".to_string() } else { title }
                 }}
             </div>
             <div class="topbar-actions">
@@ -97,21 +97,11 @@ fn TopBar() -> impl IntoView {
                     class="top-btn"
                     disabled=move || ctx.streaming.get()
                     title=move || if ctx.streaming.get() { "Stop the reply before switching models." } else { "Switch model" }
-                    on:click=move |_| ctx.modal.set(Modal::Models)
+                    on:click=move |_| open_models(ctx, None)
                 >
                     <span class="target-dot"></span>
                     <span class="target-text">{move || ctx.target_label()}</span>
                     <Icon name="chevron-down" size=13/>
-                </button>
-                <button
-                    class=move || if ctx.settings.get().agent_enabled { "top-icon-btn agent-on" } else { "top-icon-btn" }
-                    disabled=move || ctx.streaming.get()
-                    title=move || if ctx.streaming.get() { "Stop the reply before changing agent settings." } else { "Agent settings: cloud model, workspace tools, file writes, Individual or Workforce mode" }
-                    aria-label="Agent settings"
-                    on:click=move |_| ctx.modal.set(Modal::Agent)
-                >
-                    <Icon name="terminal" size=15/>
-                    <span class="top-action-label">"Agent"</span>
                 </button>
                 <button
                     class="top-icon-btn"
@@ -132,16 +122,6 @@ fn TopBar() -> impl IntoView {
                 >
                     <Icon name="link" size=15/>
                     <span class="top-action-label">"Integrations"</span>
-                </button>
-                <button
-                    class="top-icon-btn"
-                    disabled=move || ctx.streaming.get()
-                    title=move || if ctx.streaming.get() { "Stop the reply before switching models." } else { "Browse the public Hugging Face Hub" }
-                    aria-label="Browse Hugging Face Hub"
-                    on:click=move |_| ctx.modal.set(Modal::Hf)
-                >
-                    <Icon name="hub" size=15/>
-                    <span class="top-action-label">"HF Hub"</span>
                 </button>
                 {(ctx.platform.get_untracked() != "web").then(|| view! {
                     <button
@@ -165,10 +145,10 @@ fn EmptyState() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
     view! {
         <section class="empty">
-            <div class="empty-kicker">"New thread"</div>
-            <h1 class="empty-title">"Ask anything. No key, no account."</h1>
+            <div class="empty-kicker">"new session"</div>
+            <h1 class="empty-title">"Ask anything."</h1>
             <p class="empty-copy">
-                "Nitrogen sends your message to the first free, keyless route that answers. Nothing here is metered or paywalled, and no account or API key is involved. Turn on Agent to let a cloud model read or edit files in a workspace you choose and use Composio integrations; skills add reusable instructions."
+                "Hugging Face models, other imported providers, and your own local models in one window. No meter and no app-side output cap. Open the model list to pick Hugging Face models, the free Hugging Face Spaces quota, imported providers, or a GGUF or safetensors model (run it locally or share it through the cloud pool). Nitrogen Cloud serves Hugging Face Inference Providers with your Hugging Face token, a free Hugging Face Spaces quota, providers you import, and self-imported models that Nitrogen apps share in the pool. Agent mode is always on: a cloud model can list, read or edit files in a workspace you choose, add skills, and use Composio integrations. Local models run plain chat."
             </p>
             <div class="route-panel">
                 <div class="route-head">
@@ -199,7 +179,7 @@ fn EmptyState() -> impl IntoView {
                             return view! {
                                 <div class="route-loading" role="status">
                                     <span class="pulse-dot"></span>
-                                    <span>"Checking Kilo Gateway, OVHcloud AI Endpoints and AI Horde…"</span>
+                                    <span>"Checking Nitrogen Cloud…"</span>
                                 </div>
                             }.into_any();
                         }
@@ -229,7 +209,7 @@ fn EmptyState() -> impl IntoView {
                         <div class="route-list">{rows}</div>
                         <div class="route-meta">
                             {format!(
-                                "Checked {}. Free routes share public capacity; limits are set by their operators, not by Nitrogen.",
+                                "Checked {}. Hugging Face sets the limits for its models and uses your Hugging Face account; shared pool models run on the host that provides them. Nitrogen adds no quota.",
                                 short_datetime(&cat.fetched_at)
                             )}
                         </div>
@@ -237,7 +217,7 @@ fn EmptyState() -> impl IntoView {
                 }}
             </div>
             <p class="empty-note">
-                "If every cloud route is busy, queued or down, Nitrogen stops and tells you. It offers to run a small built-in model on this machine instead, and it never switches silently. AI Horde has a public queue; its position is shown before a reply starts."
+                "Nitrogen Cloud serves Hugging Face models through Hugging Face Inference Providers, a free Hugging Face Spaces quota, providers you import, and self-imported models shared by Nitrogen apps in the pool. Hugging Face Inference Providers calls need a token: set HF_TOKEN on this computer or log in with `hf auth login`. The free Hugging Face Spaces route works with your free login quota and shortens long prompts (it caps replies at 512 tokens by default). If a cloud route fails, Nitrogen stops and tells you. It offers to run the built-in model on this machine instead, and it never switches silently."
             </p>
             <div class="empty-shortcuts">
                 <span><kbd>{move || mod_key_hint(ctx, "K")}</kbd>" command palette"</span>
@@ -262,7 +242,7 @@ fn render_turn(
             <article class="turn turn-user">
                 <div class="turn-head">
                     <span class="turn-marker user"></span>
-                    <span class="role-mark">"You"</span>
+                    <span class="role-mark">"user"</span>
                 </div>
                 <div class="user-text">{message.content.clone()}</div>
             </article>
@@ -315,7 +295,7 @@ fn render_turn(
         view! {
             <div class="turn-head">
                 <span class="turn-marker"></span>
-                <span class="assistant-title">"Assistant"</span>
+                <span class="assistant-title">"assistant"</span>
             </div>
         }.into_any()
     };
@@ -487,12 +467,12 @@ fn render_live_placeholder(ctx: AppCtx, live: &Live) -> AnyView {
                     LivePhase::Queued => "Waiting in the public queue…".to_string(),
                     LivePhase::Waiting => {
                         if live.provider_name.trim().is_empty() {
-                            "Waiting for a free route…".to_string()
+                            "Waiting for the model host…".to_string()
                         } else {
                             format!("Waiting for {}…", live.provider_name)
                         }
                     }
-                    LivePhase::Connecting => "Connecting to the free cloud pool…".to_string(),
+                    LivePhase::Connecting => "Connecting to Nitrogen Cloud…".to_string(),
                     LivePhase::Streaming => String::new(),
                     other => other.label().to_string(),
                 }
@@ -621,22 +601,21 @@ fn Composer() -> impl IntoView {
                             }.into_any()
                         } else {
                             view! {
-                                <span>"Enter to send / Shift+Enter for a new line"</span>
+                                <span>"enter to send · shift+enter newline"</span>
                             }.into_any()
                         }
                     }}
                     <span class="composer-hint-right">
                         {move || {
                             let settings = ctx.settings.get();
-                            if settings.agent_enabled && settings.agent_mode == AgentMode::Workforce {
-                                "workforce · same model + role subagents".to_string()
-                            } else if settings.agent_enabled {
-                                "agent · cloud model + local tools".to_string()
-                            } else if settings.target.is_local() {
-                                format!("runs in-process on {}", ctx.device_name.get())
+                            let mode = if settings.target.is_local() {
+                                "local · plain chat"
+                            } else if settings.agent_mode == AgentMode::Workforce {
+                                "workforce"
                             } else {
-                                format!("{} commands", mod_key_hint(ctx, "K"))
-                            }
+                                "agent"
+                            };
+                            format!("{mode} · {}", ctx.target_label())
                         }}
                     </span>
                 </div>
@@ -650,15 +629,11 @@ fn composer_placeholder(ctx: AppCtx) -> String {
         return "Reply is streaming. Draft the next message here…".to_string();
     }
     let settings = ctx.settings.get_untracked();
-    if settings.agent_enabled && settings.agent_mode == AgentMode::Workforce {
-        return "Ask the workforce to research, build or review…".to_string();
+    if settings.target.is_local() {
+        return format!("Message {}…", ctx.target_label());
     }
-    if settings.agent_enabled {
-        return "Ask the agent to read, edit or use integrations…".to_string();
+    if settings.agent_mode == AgentMode::Workforce {
+        return "Ask the workforce…".to_string();
     }
-    match &settings.target {
-        Target::Auto => "Message the free cloud pool…".to_string(),
-        Target::Cloud { .. } => format!("Message {}…", ctx.target_label()),
-        Target::Local { .. } => format!("Message {}…", ctx.target_label()),
-    }
+    "Ask the agent…".to_string()
 }

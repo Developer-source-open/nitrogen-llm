@@ -172,3 +172,122 @@ async fn unknown_provider_returns_a_clear_error() {
     assert_eq!(err.kind, nitrogen_core::FailureKind::InvalidInput);
     assert!(err.message.contains("Unknown provider"));
 }
+
+#[tokio::test]
+async fn imported_model_cloud_match_uses_a_matching_pool_or_hosted_name() {
+    use std::io::Write;
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let model = files.path().join("tiny-pool.safetensors");
+    let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut file = std::fs::File::create(&model).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.write_all(&[0u8; 4]).unwrap();
+    std::fs::write(files.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    std::fs::write(files.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+
+    let nitrogen = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "local:tiny-pool")],
+    )
+    .unwrap();
+    let entry = nitrogen.import_model("Tiny Pool", &model.to_string_lossy(), None).await.unwrap();
+    assert!(!entry.builtin);
+    let matched = nitrogen.cloud_match_for_model(&entry.id).await.unwrap();
+    assert_eq!(matched.provider, "nitrogen-cloud");
+    assert_eq!(matched.model, "local:tiny-pool");
+
+    // A pool host advertises imported files by readable name; the same file matches.
+    let by_name = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "local:Tiny Pool")],
+    )
+    .unwrap();
+    let named = by_name.cloud_match_for_model(&entry.id).await.unwrap();
+    assert_eq!(named.provider, "nitrogen-cloud");
+    assert_eq!(named.model, "local:Tiny Pool");
+
+    // An older pool host that lists the random entry id also matches.
+    let id_key: &'static str = Box::leak(format!("local:{}", entry.id).into_boxed_str());
+    let by_id = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", id_key)],
+    )
+    .unwrap();
+    let keyed = by_id.cloud_match_for_model(&entry.id).await.unwrap();
+    assert_eq!(keyed.provider, "nitrogen-cloud");
+    assert_eq!(keyed.model, id_key);
+
+    let unmatched = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "org/Some-Other-Model")],
+    )
+    .unwrap();
+    assert!(unmatched.cloud_match_for_model(&entry.id).await.is_none());
+}
+
+#[tokio::test]
+async fn pool_match_beats_hosted_copy_with_the_same_name() {
+    use std::io::Write;
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let model = files.path().join("tiny-name.safetensors");
+    let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut file = std::fs::File::create(&model).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.write_all(&[0u8; 4]).unwrap();
+    std::fs::write(files.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    std::fs::write(files.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+
+    // The gateway catalog lists hosted entries before pool entries.
+    let nitrogen = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![
+            MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "org/Tiny Pool"),
+            MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "local:Tiny Pool"),
+        ],
+    )
+    .unwrap();
+    let entry = nitrogen.import_model("Tiny Pool", &model.to_string_lossy(), None).await.unwrap();
+    let matched = nitrogen.cloud_match_for_model(&entry.id).await.unwrap();
+    assert_eq!(matched.model, "local:Tiny Pool");
+
+    // With no pool host, the hosted copy with the same name is still offered.
+    let hosted_only = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "org/Tiny Pool")],
+    )
+    .unwrap();
+    let hosted = hosted_only.cloud_match_for_model(&entry.id).await.unwrap();
+    assert_eq!(hosted.model, "org/Tiny Pool");
+}
+
+#[tokio::test]
+async fn imported_model_named_like_a_builtin_keyword_runs_its_own_file() {
+    use std::io::Write;
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let model = files.path().join("tiny-builtin.safetensors");
+    let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut file = std::fs::File::create(&model).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.write_all(&[0u8; 4]).unwrap();
+    std::fs::write(files.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    std::fs::write(files.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+
+    let nitrogen = Nitrogen::with_providers(
+        data.path().to_path_buf(),
+        vec![MockProvider::ok("nitrogen-cloud", "Nitrogen Cloud", "org/other-model")],
+    )
+    .unwrap();
+    let entry = nitrogen.import_model("builtin-tune", &model.to_string_lossy(), None).await.unwrap();
+    let target = nitrogen.resolve_requested_model("local:builtin-tune").await.unwrap();
+    assert!(matches!(target, Target::Local { model } if model == entry.id));
+    let builtin = nitrogen.resolve_requested_model("local:builtin").await.unwrap();
+    assert!(matches!(builtin, Target::Local { model } if model == "builtin"));
+    let keyword = nitrogen.resolve_requested_model("local").await.unwrap();
+    assert!(matches!(keyword, Target::Local { model } if model == "builtin"));
+}

@@ -16,10 +16,28 @@ fn main() {
     if std::env::var("NITROGEN_SKIP_UI_BUILD").is_err() {
         // Use a separate target directory: the parent cargo process holds the workspace target lock.
         let target_dir = manifest.join("..").join("..").join("target").join("ui-build");
+        // Keep local usernames and home paths out of the compiled WASM debug paths.
+        let workspace_root = manifest
+            .join("..")
+            .join("..")
+            .canonicalize()
+            .unwrap_or_else(|_| manifest.join("..").join(".."));
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let mut remap = format!("--remap-path-prefix={}=/src", workspace_root.display());
+        if !home.is_empty() {
+            remap.push_str(&format!(" --remap-path-prefix={}=/builder", home));
+        }
+        let rustflags = match std::env::var("RUSTFLAGS") {
+            Ok(existing) if !existing.trim().is_empty() => format!("{existing} {remap}"),
+            _ => remap,
+        };
         let status = std::process::Command::new("trunk")
             .args(["build", "--release", "--dist", "dist"])
             .current_dir(&ui_dir)
             .env("CARGO_TARGET_DIR", &target_dir)
+            .env("RUSTFLAGS", rustflags)
             .status();
         match status {
             Ok(code) if code.success() => {}

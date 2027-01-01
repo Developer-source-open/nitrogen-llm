@@ -1,0 +1,14 @@
+{
+  "name": "nitrogen-cloud",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Public OpenAI-compatible gateway for Nitrogen LLM",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node local.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

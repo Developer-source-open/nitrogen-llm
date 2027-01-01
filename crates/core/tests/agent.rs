@@ -16,7 +16,7 @@ use futures::stream;
 use nitrogen_core::agent::AgentOptions;
 use nitrogen_core::error::CoreError;
 use nitrogen_core::providers::openai_compat::http_client;
-use nitrogen_core::providers::{KiloProvider, Provider};
+use nitrogen_core::providers::{NitrogenCloudProvider, Provider};
 use nitrogen_core::types::{
     default_agent_roles, AgentMode, ChatMessage, ChatRequest, ModelInfo, Role, Sampling, Skill, StreamEvent, Target, ToolCall,
     Usage,
@@ -710,13 +710,13 @@ async fn agent_loop_parses_streamed_tool_calls_over_http() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let provider = Arc::new(KiloProvider::with_base_url(http_client().unwrap(), format!("http://{addr}/v1")));
+    let provider = Arc::new(NitrogenCloudProvider::with_base_url(http_client().unwrap(), format!("http://{addr}/v1")));
     let nitrogen = Nitrogen::with_providers(data.path().to_path_buf(), vec![provider]).unwrap();
     let options = AgentOptions { workspace: Some(workspace.path().to_path_buf()), ..Default::default() };
     let (tx, rx) = mpsc::channel(64);
     nitrogen
         .stream_agent(
-            &Target::Cloud { provider: "kilo".into(), model: "test-model".into() },
+            &Target::Cloud { provider: "nitrogen-cloud".into(), model: "test-model".into() },
             request("Read hello.txt"),
             options,
             tx,

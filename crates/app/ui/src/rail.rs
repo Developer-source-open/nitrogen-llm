@@ -8,13 +8,13 @@ use crate::state::*;
 pub fn Rail() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
     view! {
-        <aside class="rail" aria-label="Threads and models">
+        <aside class="rail" aria-label="Sessions and models">
             <div class="rail-head">
                 <div class="brand-row">
                     <BrandMark/>
                     <div class="brand-text">
-                        <div class="wordmark">"Nitrogen"</div>
-                        <div class="brand-sub">"keyless LLM runner"</div>
+                        <div class="wordmark">"nitrogen"</div>
+                        <div class="brand-sub">"Hugging Face + local"</div>
                     </div>
                 </div>
             </div>
@@ -22,16 +22,16 @@ pub fn Rail() -> impl IntoView {
             <button
                 class="btn-new"
                 disabled=move || ctx.streaming.get()
-                title=move || if ctx.streaming.get() { "Stop the reply before starting another thread." } else { "Start a new thread" }
+                title=move || if ctx.streaming.get() { "Stop the reply before starting another session." } else { "Start a new session" }
                 on:click=move |_| new_thread(ctx)
             >
                 <Icon name="plus" size=15/>
-                <span>"New thread"</span>
+                <span>"New session"</span>
                 <kbd class="kbd-hint">{move || mod_key_hint(ctx, "N")}</kbd>
             </button>
 
             <div class="rail-label">
-                <span>"Threads"</span>
+                <span>"Sessions"</span>
                 <span class="rail-count">{move || ctx.chats.get().len().to_string()}</span>
             </div>
             <div class="threads" role="list">
@@ -39,7 +39,7 @@ pub fn Rail() -> impl IntoView {
                     let chats = ctx.chats.get();
                     if chats.is_empty() {
                         return view! {
-                            <p class="rail-empty">"No saved threads yet. Your first message starts one."</p>
+                            <p class="rail-empty">"No saved sessions yet. Your first message starts one."</p>
                         }.into_any();
                     }
                     let active_id = ctx.active_chat.get().id;
@@ -58,7 +58,7 @@ pub fn Rail() -> impl IntoView {
                                     <button
                                         class="thread-open"
                                         disabled=streaming
-                                        title="Open thread"
+                                        title="Open session"
                                         on:click=move |_| open_chat(ctx, open_id.clone())
                                     >
                                         <span class="thread-title">{chat.title.clone()}</span>
@@ -69,8 +69,8 @@ pub fn Rail() -> impl IntoView {
                                     </button>
                                     <button
                                         class="row-action"
-                                        aria-label=format!("Delete thread {delete_title}")
-                                        title="Delete thread"
+                                        aria-label=format!("Delete session {delete_title}")
+                                        title="Delete session"
                                         disabled=streaming
                                         on:click=move |_| {
                                             let next = if ctx.deleting.get_untracked().as_deref() == Some(toggle_id.as_str()) {
@@ -88,7 +88,7 @@ pub fn Rail() -> impl IntoView {
                                     let del = delete_id.clone();
                                     view! {
                                         <div class="confirm-row">
-                                            <span class="confirm-q">"Delete this thread?"</span>
+                                            <span class="confirm-q">"Delete this session?"</span>
                                             <span class="confirm-btns">
                                                 <button class="link-danger" on:click=move |_| delete_thread(ctx, del.clone())>"Delete"</button>
                                                 <button class="link-quiet" on:click=move |_| ctx.deleting.set(None)>"Keep"</button>
@@ -117,6 +117,7 @@ pub fn Rail() -> impl IntoView {
                     let catalog_loading = ctx.catalog_loading.get();
                     let catalog_error = ctx.catalog_error.get();
                     let locals = ctx.local_models.get();
+                    let routes = ctx.imported_routes.get();
                     let deleting_model = ctx.deleting_model.get();
 
                     let auto_active = target == Target::Auto;
@@ -190,36 +191,138 @@ pub fn Rail() -> impl IntoView {
                         <button
                             class="rail-link"
                             disabled=streaming
-                            on:click=move |_| ctx.modal.set(Modal::Models)
+                            on:click=move |_| open_models(ctx, None)
                         >
                             <Icon name="cloud" size=14/>
                             <span>"Browse all cloud models…"</span>
                         </button>
                     }.into_any());
 
+                    let (imported, builtin_models): (Vec<_>, Vec<_>) = locals.into_iter().partition(|m| !m.builtin);
                     rows.push(view! {
                         <div class="sub-label">
-                            <span>"Local · in-process"</span>
-                            <span class="rail-count">{locals.len().to_string()}</span>
+                            <span>"Your models · cloud or local"</span>
+                            <span class="rail-count">{imported.len().to_string()}</span>
                         </div>
                     }.into_any());
 
-                    for entry in locals {
+                    for entry in imported {
+                        let id = entry.id.clone();
+                        let name = entry.name.clone();
+                        let (local_active, cloud_active) = imported_mode_state(&target, &routes, &id);
+                        let is_active = local_active || cloud_active;
+                        let checking = ctx.imported_checking.get();
+                        let this_checking = checking.as_deref() == Some(id.as_str());
+                        let mut sub = format!("imported · {} · {} · cloud or local", entry.format.to_uppercase(), format_bytes(entry.size_bytes));
+                        if matches!(routes.get(&id), Some(None)) {
+                            sub.push_str(" · no cloud route now");
+                        }
+                        if !entry.runnable {
+                            sub.push_str(" · local not runnable");
+                        }
+                        let confirm = deleting_model.as_deref() == Some(id.as_str());
+                        let main_id = id.clone();
+                        let main_name = name.clone();
+                        // Until a route check answers, a row click tries Cloud; a known missing route
+                        // falls back to Local when the file can run here.
+                        let default_cloud = !matches!(routes.get(&id), Some(None)) || !entry.runnable;
+                        let main_title = if this_checking { format!("Checking the cloud route for {name}…") } else if default_cloud { format!("Use {name} in cloud") } else { format!("Use {name} locally") };
+                        let cloud_id = id.clone();
+                        let cloud_name = name.clone();
+                        let local_id = id.clone();
+                        let local_name = name.clone();
+                        let local_disabled = streaming || !entry.runnable;
+                        let local_title = if entry.runnable { format!("Use {name} locally") } else { "Cannot run locally on this machine".to_string() };
+                        let toggle_id = id.clone();
+                        let remove_id = id.clone();
+                        let remove_name = name.clone();
+                        rows.push(view! {
+                            <div class="model-wrap">
+                                <div class=if is_active { "model-row-wrap active" } else { "model-row-wrap" }>
+                                    <button
+                                        class=if is_active { "model-row model-row-local active" } else { "model-row model-row-local" }
+                                        disabled=streaming || this_checking
+                                        aria-current=if is_active { Some("true") } else { None }
+                                        title=main_title
+                                        on:click=move |_| {
+                                            if default_cloud {
+                                                pick_imported_cloud(ctx, main_id.clone(), main_name.clone());
+                                            } else {
+                                                pick_imported_local(ctx, main_id.clone(), main_name.clone());
+                                            }
+                                        }
+                                    >
+                                        <span class="model-ico"><Icon name="chip" size=15/></span>
+                                        <span class="model-text">
+                                            <span class="model-name">{entry.name.clone()}</span>
+                                            <span class="model-sub">{sub}</span>
+                                        </span>
+                                    </button>
+                                    <button
+                                        class=if cloud_active { "model-mode-btn active" } else { "model-mode-btn" }
+                                        aria-label=format!("Use {name} in cloud")
+                                        title=format!("Use {name} in cloud")
+                                        disabled=streaming || this_checking
+                                        on:click=move |_| pick_imported_cloud(ctx, cloud_id.clone(), cloud_name.clone())
+                                    >
+                                        <Icon name="cloud" size=14/>
+                                    </button>
+                                    <button
+                                        class=if local_active { "model-mode-btn active" } else { "model-mode-btn" }
+                                        aria-label=local_title.clone()
+                                        title=local_title
+                                        disabled=local_disabled
+                                        on:click=move |_| pick_imported_local(ctx, local_id.clone(), local_name.clone())
+                                    >
+                                        <Icon name="chip" size=14/>
+                                    </button>
+                                    <button
+                                        class="row-action"
+                                        aria-label=format!("Remove local model {remove_name}")
+                                        title="Remove local model"
+                                        disabled=streaming
+                                        on:click=move |_| {
+                                            let next = if ctx.deleting_model.get_untracked().as_deref() == Some(toggle_id.as_str()) {
+                                                None
+                                            } else {
+                                                Some(toggle_id.clone())
+                                            };
+                                            ctx.deleting_model.set(next);
+                                        }
+                                    >
+                                        <Icon name="trash" size=14/>
+                                    </button>
+                                </div>
+                                {confirm.then(|| view! {
+                                    <div class="confirm-row">
+                                        <span class="confirm-q">"Remove model and cached weights?"</span>
+                                        <span class="confirm-btns">
+                                            <button class="link-danger" on:click=move |_| delete_local_model(ctx, remove_id.clone())>"Remove"</button>
+                                            <button class="link-quiet" on:click=move |_| ctx.deleting_model.set(None)>"Keep"</button>
+                                        </span>
+                                    </div>
+                                })}
+                            </div>
+                        }.into_any());
+                    }
+
+                    rows.push(view! {
+                        <div class="sub-label">
+                            <span>"Local · in-process"</span>
+                            <span class="rail-count">{builtin_models.len().to_string()}</span>
+                        </div>
+                    }.into_any());
+
+                    for entry in builtin_models {
                         let id = entry.id.clone();
                         let is_active = matches!(&target, Target::Local { model } if model == &id);
-                        let builtin = entry.builtin;
                         let runnable = entry.runnable;
                         let disabled = streaming || !runnable;
-                        let origin = if builtin { "built-in" } else { "imported" };
-                        let mut sub = format!("{origin} · {} · {}", entry.format.to_uppercase(), format_bytes(entry.size_bytes));
+                        let mut sub = format!("built-in · {} · {}", entry.format.to_uppercase(), format_bytes(entry.size_bytes));
                         if !runnable {
                             sub.push_str(" · not runnable");
                         }
-                        let confirm = deleting_model.as_deref() == Some(id.as_str());
                         let click_id = id.clone();
-                        let toggle_id = id.clone();
-                        let remove_id = id.clone();
-                        let remove_name = entry.name.clone();
                         rows.push(view! {
                             <div class="model-wrap">
                                 <div class=if is_active { "model-row-wrap active" } else { "model-row-wrap" }>
@@ -235,34 +338,7 @@ pub fn Rail() -> impl IntoView {
                                             <span class="model-sub">{sub}</span>
                                         </span>
                                     </button>
-                                    {(!builtin).then(|| view! {
-                                        <button
-                                            class="row-action"
-                                            aria-label=format!("Remove local model {remove_name}")
-                                            title="Remove local model"
-                                            disabled=streaming
-                                            on:click=move |_| {
-                                                let next = if ctx.deleting_model.get_untracked().as_deref() == Some(toggle_id.as_str()) {
-                                                    None
-                                                } else {
-                                                    Some(toggle_id.clone())
-                                                };
-                                                ctx.deleting_model.set(next);
-                                            }
-                                        >
-                                            <Icon name="trash" size=14/>
-                                        </button>
-                                    })}
                                 </div>
-                                {confirm.then(|| view! {
-                                    <div class="confirm-row">
-                                        <span class="confirm-q">"Remove model and cached weights?"</span>
-                                        <span class="confirm-btns">
-                                            <button class="link-danger" on:click=move |_| delete_local_model(ctx, remove_id.clone())>"Remove"</button>
-                                            <button class="link-quiet" on:click=move |_| ctx.deleting_model.set(None)>"Keep"</button>
-                                        </span>
-                                    </div>
-                                })}
                             </div>
                         }.into_any());
                     }
@@ -295,8 +371,8 @@ pub fn Rail() -> impl IntoView {
                     class="rail-foot-btn"
                     title=move || match ctx.settings.get().theme {
                         ThemePref::System => "Theme: follow this system. Click to change.",
-                        ThemePref::Light => "Theme: warm paper. Click to change.",
-                        ThemePref::Dark => "Theme: near-black. Click to change.",
+                        ThemePref::Light => "Theme: light. Click to change.",
+                        ThemePref::Dark => "Theme: dark. Click to change.",
                     }
                     on:click=move |_| cycle_theme(ctx)
                 >

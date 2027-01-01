@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Keyless cloud providers, Hugging Face client, model registry and in-process inference for Nitrogen LLM"
+description = "Nitrogen Cloud gateway client (Hugging Face, free Space, imported providers and pool models), Hugging Face client, model registry and in-process inference for Nitrogen LLM"
 
 [features]
 default = []

@@ -7,6 +7,9 @@ use serde::Serialize;
 use crate::error::CoreError;
 
 pub use nitrogen_types::{now_iso, title_from_prompt, Chat, Settings, Skill, ThemePref};
+use nitrogen_types::ImportedProvider;
+
+const PROVIDER_LIMIT: usize = 32;
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
@@ -57,8 +60,55 @@ impl DataStore {
         self.root.join("integrations.json")
     }
 
+    fn providers_path(&self) -> PathBuf {
+        self.root.join("providers.json")
+    }
+
     fn settings_path(&self) -> PathBuf {
         self.root.join("settings.json")
+    }
+
+    /// Imported provider configs, including API keys. Stored locally with owner-only permissions.
+    pub fn load_imported_providers(&self) -> Vec<ImportedProvider> {
+        let Ok(text) = fs::read_to_string(self.providers_path()) else {
+            return Vec::new();
+        };
+        let items: Vec<ImportedProvider> = match serde_json::from_str(&text) {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!("providers.json is unreadable ({err}); ignoring imported providers");
+                return Vec::new();
+            }
+        };
+        let mut out: Vec<ImportedProvider> = Vec::new();
+        for item in items {
+            let Some(preset) = nitrogen_types::provider_preset(&item.preset) else {
+                continue;
+            };
+            let key = item.api_key.trim();
+            if key.len() > 512 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                continue;
+            }
+            if preset.requires_key && key.is_empty() {
+                continue;
+            }
+            if out.iter().any(|existing| existing.preset == preset.id) {
+                continue;
+            }
+            out.push(ImportedProvider {
+                preset: preset.id.to_string(),
+                name: preset.name.to_string(),
+                api_key: key.to_string(),
+            });
+            if out.len() >= PROVIDER_LIMIT {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn save_imported_providers(&self, providers: &[ImportedProvider]) -> Result<(), CoreError> {
+        write_secret_json_atomic(&self.providers_path(), &providers)
     }
 
     fn ensure(&self) -> Result<(), CoreError> {
@@ -265,13 +315,52 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Cor
     let text = serde_json::to_string_pretty(value)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text)?;
-    if let Err(first) = fs::rename(&tmp, path) {
+    replace_atomic(&tmp, path)
+}
+
+/// Writes JSON with owner-only permissions (0600 on Unix) and replaces the file atomically.
+pub fn write_secret_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(value)?;
+    let tmp = path.with_extension("json.tmp");
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp, text)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    replace_atomic(&tmp, path)
+}
+
+fn replace_atomic(tmp: &Path, path: &Path) -> Result<(), CoreError> {
+    if let Err(first) = fs::rename(tmp, path) {
         // Windows does not replace an existing file with rename; remove then rename.
         if path.exists() {
             fs::remove_file(path)?;
-            fs::rename(&tmp, path).map_err(|_| first)?;
+            fs::rename(tmp, path).map_err(|_| first)?;
         } else {
-            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(tmp);
             return Err(first.into());
         }
     }
@@ -298,7 +387,7 @@ mod tests {
         let store = DataStore::at(dir.path().to_path_buf()).unwrap();
         let mut settings = store.load_settings();
         assert_eq!(settings.target, Target::Auto);
-        settings.target = Target::Cloud { provider: "kilo".into(), model: "kilo-auto/free".into() };
+        settings.target = Target::Cloud { provider: "nitrogen-cloud".into(), model: "Qwen/Qwen3-8B".into() };
         settings.endpoint_port = 12345;
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings().target, settings.target);
@@ -328,6 +417,38 @@ mod tests {
         store.clear_composio_key().unwrap();
         assert!(store.load_composio_key().is_none());
         assert_eq!(store.list_skills().len(), 3);
+    }
+
+    #[test]
+    fn imported_providers_are_filtered_and_saved_with_owner_only_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::at(dir.path().to_path_buf()).unwrap();
+        assert!(store.load_imported_providers().is_empty());
+        let saved = vec![
+            crate::types::ImportedProvider { preset: "pollinations".into(), name: "Old name".into(), api_key: "".into() },
+            crate::types::ImportedProvider { preset: "openrouter".into(), name: "OpenRouter".into(), api_key: "sk-local-secret-123".into() },
+        ];
+        store.save_imported_providers(&saved).unwrap();
+        let loaded = store.load_imported_providers();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].preset, "pollinations");
+        assert_eq!(loaded[0].name, "Pollinations (free)");
+        assert_eq!(loaded[1].api_key, "sk-local-secret-123");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.root().join("providers.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Bad entries in a tampered file are dropped on load.
+        fs::write(
+            store.root().join("providers.json"),
+            r#"[{"preset":"openrouter","name":"x","api_key":"bad key with spaces"},{"preset":"unknown","name":"x","api_key":"sk-12345678"},{"preset":"groq","name":"x","api_key":"sk-valid-123456"}]"#,
+        )
+        .unwrap();
+        let rel = store.load_imported_providers();
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].preset, "groq");
     }
 
     #[test]

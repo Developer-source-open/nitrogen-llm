@@ -188,6 +188,95 @@ impl Target {
     }
 }
 
+/// Fixed provider presets mirrored in `cloud/src/cloud.mjs`. The gateway owns the base URL
+/// for each preset; the app stores only the preset id and the local API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub requires_key: bool,
+    pub note: &'static str,
+}
+
+/// Keep ids and order in sync with `PROVIDER_PRESETS` in `cloud/src/cloud.mjs`.
+pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "openrouter",
+        name: "OpenRouter",
+        requires_key: true,
+        note: "Routes many models, including some with a free tier.",
+    },
+    ProviderPreset {
+        id: "groq",
+        name: "Groq",
+        requires_key: true,
+        note: "Serves open models with a free tier and paid usage.",
+    },
+    ProviderPreset {
+        id: "gemini",
+        name: "Google Gemini",
+        requires_key: true,
+        note: "Google AI Studio keys use Gemini models, including a free tier.",
+    },
+    ProviderPreset {
+        id: "together",
+        name: "Together AI",
+        requires_key: true,
+        note: "Serves open models.",
+    },
+    ProviderPreset {
+        id: "deepseek",
+        name: "DeepSeek",
+        requires_key: true,
+        note: "Serves its own chat models.",
+    },
+    ProviderPreset {
+        id: "mistral",
+        name: "Mistral AI",
+        requires_key: true,
+        note: "Serves Mistral and other models.",
+    },
+    ProviderPreset {
+        id: "xai",
+        name: "xAI",
+        requires_key: true,
+        note: "Serves Grok models.",
+    },
+    ProviderPreset {
+        id: "openai",
+        name: "OpenAI",
+        requires_key: true,
+        note: "Serves GPT models.",
+    },
+    ProviderPreset {
+        id: "fireworks",
+        name: "Fireworks AI",
+        requires_key: true,
+        note: "Serves open models.",
+    },
+    ProviderPreset {
+        id: "pollinations",
+        name: "Pollinations (free)",
+        requires_key: false,
+        note: "Free anonymous tier: no key, one reply at a time, about 100 replies a day per IP, best effort.",
+    },
+];
+
+pub fn provider_preset(id: &str) -> Option<&'static ProviderPreset> {
+    let clean = id.trim().to_ascii_lowercase();
+    PROVIDER_PRESETS.iter().find(|preset| preset.id == clean)
+}
+
+/// A provider imported into Nitrogen. The API key stays in the local app data folder and
+/// is sent only to Nitrogen Cloud on requests for this provider's models.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedProvider {
+    pub preset: String,
+    pub name: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -305,6 +394,59 @@ pub struct HfSearchPage {
     pub next_cursor: Option<String>,
 }
 
+/// Hugging Face pipeline tags that turn text into vectors or scores (embeddings), not chat.
+pub const EMBEDDING_PIPELINES: &[&str] = &["sentence-similarity", "feature-extraction", "image-feature-extraction"];
+
+/// Hugging Face pipeline tags for encoders, classifiers, rerankers, speech and image models
+/// that cannot hold a chat conversation. Keep in sync with `NON_CHAT_PIPELINE_TAGS` in
+/// `cloud/src/cloud.mjs`; a cloud test checks parity.
+pub const NON_CHAT_PIPELINES: &[&str] = &[
+    "sentence-similarity",
+    "feature-extraction",
+    "image-feature-extraction",
+    "text-ranking",
+    "text-classification",
+    "token-classification",
+    "fill-mask",
+    "zero-shot-classification",
+    "question-answering",
+    "table-question-answering",
+    "translation",
+    "summarization",
+    "text-to-speech",
+    "automatic-speech-recognition",
+    "audio-classification",
+    "image-classification",
+    "image-segmentation",
+    "object-detection",
+    "depth-estimation",
+    "mask-generation",
+    "video-classification",
+    "text-to-image",
+    "image-to-image",
+    "unconditional-image-generation",
+    "image-to-video",
+    "text-to-video",
+    "visual-question-answering",
+    "text-to-3d",
+    "image-to-3d",
+];
+
+pub fn is_non_chat_pipeline(pipeline_tag: &str) -> bool {
+    let tag = pipeline_tag.trim().to_ascii_lowercase();
+    NON_CHAT_PIPELINES.iter().any(|known| *known == tag)
+}
+
+/// True for pipelines that turn text into vectors or scores (embeddings), not chat replies.
+pub fn is_embedding_pipeline(pipeline_tag: &str) -> bool {
+    let tag = pipeline_tag.trim().to_ascii_lowercase();
+    EMBEDDING_PIPELINES.iter().any(|known| *known == tag)
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HfFileInfo {
     pub path: String,
@@ -320,6 +462,13 @@ pub struct HfResolution {
     pub likes: u64,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_tag: Option<String>,
+    /// False for embedding, classifier, speech and image repos that cannot hold a chat.
+    #[serde(default = "default_true")]
+    pub chat_capable: bool,
+    #[serde(default)]
+    pub embedding_model: bool,
     #[serde(default)]
     pub gguf_files: Vec<HfFileInfo>,
     #[serde(default)]
@@ -491,7 +640,8 @@ pub struct Settings {
     pub endpoint_enabled: bool,
     pub endpoint_port: u16,
     pub last_chat_id: Option<String>,
-    /// Agent mode runs a cloud model with local workspace tools, skills and Composio integrations.
+    /// Agent mode is always on. Cloud models use local workspace tools, skills and Composio integrations;
+    /// local targets run plain chat because the local engine has no tools.
     pub agent_enabled: bool,
     /// Individual uses one agent; Workforce lets the same cloud model use role subagents.
     pub agent_mode: AgentMode,
@@ -516,7 +666,7 @@ impl Default for Settings {
             endpoint_enabled: false,
             endpoint_port: 11435,
             last_chat_id: None,
-            agent_enabled: false,
+            agent_enabled: true,
             agent_mode: AgentMode::Individual,
             workforce_roles: default_agent_roles(),
             agent_workspace: None,
@@ -538,9 +688,13 @@ impl Settings {
         if next.endpoint_port < 1024 {
             next.endpoint_port = 11435;
         }
-        // Agent mode needs a cloud model; local targets are plain chat only.
-        if next.target.is_local() {
-            next.agent_enabled = false;
+        // Agent mode is always on; local targets run plain chat without tools.
+        next.agent_enabled = true;
+        // Old saved targets can name a provider that no longer exists; fall back to Auto.
+        if let Target::Cloud { provider, .. } = &next.target {
+            if provider != "nitrogen-cloud" {
+                next.target = Target::Auto;
+            }
         }
         next.agent_workspace = next
             .agent_workspace
@@ -615,7 +769,7 @@ pub fn now_iso() -> String {
 pub fn title_from_prompt(prompt: &str) -> String {
     let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
-        return "New thread".to_string();
+        return "New session".to_string();
     }
     let mut title: String = collapsed.chars().take(60).collect();
     if collapsed.chars().count() > 60 {
@@ -715,5 +869,41 @@ mod tests {
         settings.sampling.max_tokens = 512;
         let clean = settings.sanitized();
         assert_eq!(clean.sampling.max_tokens, 0);
+    }
+
+    #[test]
+    fn agent_mode_is_always_on_even_after_loading_a_saved_off_value() {
+        let mut settings = Settings::default();
+        assert!(settings.agent_enabled);
+        settings.agent_enabled = false;
+        settings.target = Target::Local { model: "builtin".into() };
+        let clean = settings.sanitized();
+        assert!(clean.agent_enabled);
+    }
+
+    #[test]
+    fn retired_provider_targets_fall_back_to_auto() {
+        let mut settings = Settings::default();
+        settings.target = Target::Cloud { provider: "kilo".into(), model: "kilo-auto/free".into() };
+        assert_eq!(settings.sanitized().target, Target::Auto);
+        settings.target = Target::Cloud { provider: "nitrogen-cloud".into(), model: "Qwen/Qwen3-8B".into() };
+        assert_eq!(
+            settings.sanitized().target,
+            Target::Cloud { provider: "nitrogen-cloud".into(), model: "Qwen/Qwen3-8B".into() }
+        );
+    }
+
+    #[test]
+    fn non_chat_pipeline_tags_are_classified() {
+        assert!(is_non_chat_pipeline("sentence-similarity"));
+        assert!(is_non_chat_pipeline(" Feature-Extraction "));
+        assert!(is_non_chat_pipeline("text-to-speech"));
+        assert!(is_non_chat_pipeline("text-ranking"));
+        assert!(!is_non_chat_pipeline("text-generation"));
+        assert!(is_embedding_pipeline("sentence-similarity"));
+        assert!(is_embedding_pipeline("feature-extraction"));
+        assert!(!is_embedding_pipeline("text-to-speech"));
+        assert!(!is_embedding_pipeline("text-ranking"));
+        assert!(!is_embedding_pipeline("text-generation"));
     }
 }

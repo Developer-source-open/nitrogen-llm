@@ -11,9 +11,9 @@ use crate::state::*;
 pub fn Instrument() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
     view! {
-        <aside class="instrument" aria-label="Instrument panel">
+        <aside class="instrument" aria-label="Session panel">
             <div class="inst-head">
-                <span class="inst-title">"Instrument"</span>
+                <span class="inst-title">"Session"</span>
                 {move || {
                     let live = active_live(ctx);
                     let streaming = ctx.streaming.get();
@@ -49,10 +49,10 @@ pub fn Instrument() -> impl IntoView {
                         match &settings.target {
                             Target::Auto => match ctx.catalog.get() {
                                 Some(cat) if !cat.providers.is_empty() => format!(
-                                    "Tries {} in order. Fails over before any visible text.",
+                                    "Routes through {}. Serves Hugging Face models, the free Spaces quota, imported providers, and pool models.",
                                     cat.providers.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(" → ")
                                 ),
-                                _ => "Kilo Gateway → OVHcloud AI Endpoints → AI Horde, in order.".to_string(),
+                                _ => "Nitrogen Cloud: Hugging Face Inference Providers, free Spaces quota, imported providers, then the pool.".to_string(),
                             },
                             Target::Cloud { provider, model } => {
                                 let catalog = ctx.catalog.get();
@@ -68,12 +68,12 @@ pub fn Instrument() -> impl IntoView {
                     <span>"Agent"</span>
                     <span>{move || {
                         let settings = ctx.settings.get();
-                        if settings.agent_enabled && settings.agent_mode == nitrogen_types::AgentMode::Workforce {
+                        if settings.target.is_local() {
+                            "on · local models run plain chat".to_string()
+                        } else if settings.agent_mode == nitrogen_types::AgentMode::Workforce {
                             format!("on · workforce · {} roles · same model", settings.workforce_roles.len())
-                        } else if settings.agent_enabled {
-                            "on · individual · cloud model + local tools".to_string()
                         } else {
-                            "off · plain chat".to_string()
+                            "on · individual · cloud model + local tools".to_string()
                         }
                     }}</span>
                 </div>
@@ -84,7 +84,7 @@ pub fn Instrument() -> impl IntoView {
             </section>
 
             <section class="inst-section">
-                <h2 class="inst-label">"Live"</h2>
+                <h2 class="inst-label">"Context"</h2>
                 {move || {
                     let _tick = ctx.tick.get();
                     let now = ctx.now_ms.get();
@@ -233,7 +233,7 @@ pub fn Instrument() -> impl IntoView {
                 {move || {
                     if ctx.platform.get() == "web" {
                         return view! {
-                            <p class="inst-note">"The localhost OpenAI endpoint, in-process candle models and model import run in the desktop app only. This hosted build uses the free cloud routes."</p>
+                            <p class="inst-note">"The localhost OpenAI endpoint, in-process candle models and model import run in the desktop app only. This hosted build uses Nitrogen Cloud."</p>
                         }.into_any();
                     }
                     let endpoint = ctx.endpoint.get();
@@ -241,7 +241,7 @@ pub fn Instrument() -> impl IntoView {
                     let running = endpoint.enabled && endpoint.running;
                     let has_error = endpoint.error.is_some();
                     let status_line = if running {
-                        format!("Listening on 127.0.0.1:{} · loopback only, no key.", endpoint.port)
+                        format!("Listening on 127.0.0.1:{} · OpenAI-compatible. Add a server key before sharing it in the cloud pool.", endpoint.port)
                     } else if let Some(err) = endpoint.error.clone() {
                         err
                     } else if enabled_pref {
@@ -313,13 +313,13 @@ pub fn Instrument() -> impl IntoView {
                                 </div>
                             }
                         })}
-                        <p class="inst-note">"OpenAI-compatible /v1/models and /v1/chat/completions. Request models: nitrogen-auto, local, local:<id>, or an exact catalog id."</p>
+                        <p class="inst-note">"OpenAI-compatible /v1/models and /v1/chat/completions. Imported models are listed as local:<name>. To share them through the Nitrogen cloud pool, set a server key (NITROGEN_SERVER_KEY or a 16–256 character server.key file in the app data folder), expose this endpoint through a tunnel or proxy, and add the URL (ending in /v1) and key to NITROGEN_CLOUD_POOL_URLS and NITROGEN_CLOUD_POOL_KEY on a key-protected Nitrogen Cloud (NITROGEN_CLOUD_KEY set on the gateway, and in this app or in a cloud.key file). Request models: nitrogen-auto, local, local:<name>, any catalog id, a Hugging Face repo id, or an imported model name. While the endpoint is on, closing the window keeps it running in the Dock; quit the app to stop it."</p>
                     }.into_any()
                 }}
             </section>
 
             <p class="inst-footnote">
-                "Free cloud routes share public capacity. Their operators set the rate limits and queues; Nitrogen adds none of its own: no quota, no metering, no account, no telemetry."
+                "Hugging Face sets the limits for its models and uses your Hugging Face account; pool models run on the host that shares them. Nitrogen adds no quota, metering, account or telemetry."
             </p>
         </aside>
     }

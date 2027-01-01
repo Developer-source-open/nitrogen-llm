@@ -4,199 +4,560 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#f2eee5" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#151513" media="(prefers-color-scheme: dark)" />
-    <title>Nitrogen LLM — Downloads</title>
+    <meta name="theme-color" content="#fbfbfb" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0c0c0c" media="(prefers-color-scheme: dark)" />
+    <title>Nitrogen LLM — Hugging Face and local models in one app</title>
     <meta
       name="description"
-      content="Download Nitrogen LLM for macOS, Windows, or Linux. A free, keyless LLM chat app with an in-process local engine and an optional cloud-model agent mode with skills and Composio integrations."
+      content="Download Nitrogen LLM for macOS, Windows, or Linux. Chat with Hugging Face models through Nitrogen Cloud and run your own GGUF or safetensors models in-process. Agent mode is always on for cloud models, with local workspace tools."
     />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon.png" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <div class="sheet">
-      <header class="masthead">
-        <a class="brand" href="/" aria-label="Nitrogen LLM downloads">
-          <img src="/favicon.svg" width="26" height="26" alt="" />
-          <span>Nitrogen LLM</span>
+    <div class="frame">
+      <header class="site-head">
+        <a class="brand" href="/" aria-label="Nitrogen LLM home">
+          <span class="brand-glyph" aria-hidden="true">N</span>
+          <span class="brand-name">nitrogen</span>
         </a>
-        <p class="release">Desktop builds <span>v0.5.0</span></p>
+        <nav class="nav" aria-label="Primary">
+          <a href="#downloads">Downloads</a>
+          <a href="#hf-login">HF login</a>
+          <a href="#features">Features</a>
+          <a href="#faq">FAQ</a>
+          <a href="#checksums">Checksums</a>
+        </nav>
+        <a class="btn btn-solid btn-head" href="#downloads"><span aria-hidden="true">↓</span> Download</a>
       </header>
 
       <main>
         <section class="hero" aria-labelledby="title">
-          <div class="tile" aria-hidden="true">
-            <span class="tile-num">7</span>
-            <span class="tile-sym">N</span>
-            <div class="tile-foot">
-              <span class="tile-name">Nitrogen</span>
-              <span class="tile-mass">14.007</span>
+          <p class="eyebrow">Desktop app · macOS v0.10.0 · Windows and Linux v0.5.0</p>
+          <h1 id="title">Hugging Face, other providers, and local models in one window.</h1>
+          <p class="sub">
+            Chat with Hugging Face models through Nitrogen Cloud, including a free Hugging Face Spaces quota. Import other providers with your own key, or run your own GGUF and safetensors models in-process. No account. No meter.
+          </p>
+
+          <div class="install" id="downloads">
+            <input class="tab-radio" type="radio" name="build" id="build-mac-arm" checked />
+            <input class="tab-radio" type="radio" name="build" id="build-mac-x64" />
+            <input class="tab-radio" type="radio" name="build" id="build-win" />
+            <input class="tab-radio" type="radio" name="build" id="build-linux-x64" />
+            <input class="tab-radio" type="radio" name="build" id="build-linux-arm" />
+
+            <div class="install-tabs" role="tablist" aria-label="Choose a build">
+              <label for="build-mac-arm" role="tab">macOS arm64</label>
+              <label for="build-mac-x64" role="tab">macOS Intel</label>
+              <label for="build-win" role="tab">Windows x64</label>
+              <label for="build-linux-x64" role="tab">Linux amd64</label>
+              <label for="build-linux-arm" role="tab">Linux arm64</label>
+            </div>
+
+            <div class="install-panels">
+              <div class="install-panel panel-mac-arm" role="tabpanel">
+                <div class="install-file">
+                  <code>nitrogen-llm_0.10.0_macos_aarch64.dmg</code>
+                  <span class="size">7.3 MB</span>
+                  <span class="os-note">macOS 10.15 or newer · Apple Silicon</span>
+                </div>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.10.0_macos_aarch64.dmg" download>Download .dmg</a>
+              </div>
+              <div class="install-panel panel-mac-x64" role="tabpanel">
+                <div class="install-file">
+                  <code>nitrogen-llm_0.10.0_macos_x64.dmg</code>
+                  <span class="size">8.1 MB</span>
+                  <span class="os-note">macOS 10.15 or newer · Intel</span>
+                </div>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.10.0_macos_x64.dmg" download>Download .dmg</a>
+              </div>
+              <div class="install-panel panel-win" role="tabpanel">
+                <div class="install-file">
+                  <code>nitrogen-llm_0.5.0_windows_x64.msi</code>
+                  <span class="size">8.5 MB</span>
+                  <span class="os-note">Windows 10 or 11 · 64-bit · v0.5.0 build</span>
+                </div>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.5.0_windows_x64.msi" download>Download .msi</a>
+              </div>
+              <div class="install-panel panel-linux-x64" role="tabpanel">
+                <div class="install-file">
+                  <code>nitrogen-llm_0.5.0_linux_amd64.deb</code>
+                  <span class="size">8.2 MB</span>
+                  <span class="os-note">Debian or Ubuntu · amd64 · v0.5.0 build</span>
+                </div>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.5.0_linux_amd64.deb" download>Download .deb</a>
+              </div>
+              <div class="install-panel panel-linux-arm" role="tabpanel">
+                <div class="install-file">
+                  <code>nitrogen-llm_0.5.0_linux_arm64.deb</code>
+                  <span class="size">7.7 MB</span>
+                  <span class="os-note">Debian or Ubuntu · arm64 · v0.5.0 build</span>
+                </div>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.5.0_linux_arm64.deb" download>Download .deb</a>
+              </div>
             </div>
           </div>
-          <div class="hero-copy">
-            <h1 id="title">Nitrogen LLM</h1>
-            <p class="lead">Chat without an account, a key, or a meter.</p>
-            <p class="body">
-              A desktop app for macOS, Windows, and Linux. Free public cloud routes and an
-              in-process local engine are built in. Turn on Agent mode to let a cloud model use
-              files in a workspace you choose, skills, and optional Composio integrations with
-              your own key. Pick your installer below. The app sets no limit on requests, tokens,
-              or chat history.
-            </p>
+
+          <p class="install-note">
+            Direct downloads. Free and open source under the MIT licence. <a href="#checksums">Verify a download</a>.
+            macOS installers are 0.10.0. Windows and Linux installers are still 0.5.0 until the next tagged release build runs.
+            New in 0.10.0: imported models can run your own file in cloud mode. Imported models sit in the models list with Cloud and Local buttons. Nitrogen Cloud 2.2.0 routes a shared imported model (local:&lt;name&gt;) to the Nitrogen pool host that shares it, and that host runs the shared file with its own engine. A pool match is preferred over a hosted model with the same name. The file stays on the pool host and is not uploaded to Nitrogen Cloud; Vercel has no GPU. Pool hosts are used only when the gateway has NITROGEN_CLOUD_KEY set, and the app reads that key from its environment or a cloud.key file. The local endpoint lists imported models by name and reads its bearer key from NITROGEN_SERVER_KEY or a server.key file.
+          </p>
+        </section>
+
+        <section class="product-band" aria-label="Nitrogen app preview">
+          <div class="product-inner">
+            <div class="term" aria-hidden="true">
+              <div class="term-bar">
+                <span class="term-dots">● ● ●</span>
+                <span class="term-title">nitrogen — new session</span>
+                <span class="term-meta">v0.10.0</span>
+              </div>
+              <div class="term-body">
+                <aside class="term-side">
+                  <div class="term-word">nitrogen</div>
+                  <div class="term-new"><span>+ new session</span><span>⌘N</span></div>
+                  <div class="term-label">sessions</div>
+                  <div class="term-row active">read the release notes</div>
+                  <div class="term-row">compare Hugging Face models</div>
+                  <div class="term-label">models</div>
+                  <div class="term-row active">Auto route</div>
+                  <div class="term-sub">Hugging Face + free Space + imported</div>
+                  <div class="term-row">Nitrogen Cloud</div>
+                  <div class="term-row">Hugging Face catalog</div>
+                  <div class="term-row">Local · SmolLM2 135M</div>
+                </aside>
+                <div class="term-main">
+                  <div class="term-top">
+                    <span>read the release notes</span>
+                    <span class="term-chip">agent</span>
+                  </div>
+                  <div class="term-chat">
+                    <p class="term-user"><span class="term-bar-mark">▌</span> Read note.txt in my workspace and tell me what it says.</p>
+                    <p class="term-ai"><b>assistant</b> <span>Nitrogen Cloud · nitrogen-auto</span></p>
+                    <p class="term-tool">○ list_files .</p>
+                    <p class="term-tool">○ read_file note.txt</p>
+                    <p class="term-text">The note says: ship it. It is the only file in the folder.</p>
+                  </div>
+                  <div class="term-composer"><span class="term-prompt">&gt;</span> Ask the agent…</div>
+                  <div class="term-foot"><span>enter to send · shift+enter newline</span><span>agent · nitrogen-auto</span></div>
+                </div>
+                <aside class="term-inst">
+                  <div class="term-label">session</div>
+                  <div class="term-kv"><span>route</span><span>nitrogen-auto</span></div>
+                  <div class="term-kv"><span>agent</span><span>on · individual</span></div>
+                  <div class="term-kv"><span>state</span><span>complete</span></div>
+                  <div class="term-label">context</div>
+                  <div class="term-grid">
+                    <div><small>first token</small><b>0.84 s</b></div>
+                    <div><small>speed</small><b>62.1 tok/s</b></div>
+                    <div><small>tokens</small><b>128</b></div>
+                    <div><small>latency</small><b>2.06 s</b></div>
+                  </div>
+                  <div class="term-label">sampling</div>
+                  <div class="term-kv"><span>temperature</span><span>0.70</span></div>
+                  <div class="term-kv"><span>top-p</span><span>0.90</span></div>
+                </aside>
+              </div>
+            </div>
+            <p class="term-caption">Fig 0. The desktop app: sessions and models on the left, the transcript and composer in the centre, live route and context readouts on the right.</p>
           </div>
         </section>
 
-        <section class="downloads" aria-label="Downloads">
-          <div class="os">
-            <header class="os-head">
-              <h2>macOS</h2>
-              <p>macOS 10.15 or newer</p>
-            </header>
-            <ul class="builds">
-              <li class="build">
-                <div class="build-copy">
-                  <p class="build-name">Apple Silicon <span class="arch">arm64</span></p>
-                  <p class="build-meta">
-                    <code>nitrogen-llm_0.5.0_macos_aarch64.dmg</code>
-                    <span class="size">7.2 MB</span>
-                  </p>
-                </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.5.0_macos_aarch64.dmg" download>Download .dmg</a>
-              </li>
-              <li class="build">
-                <div class="build-copy">
-                  <p class="build-name">Intel <span class="arch">x86_64</span></p>
-                  <p class="build-meta">
-                    <code>nitrogen-llm_0.5.0_macos_x64.dmg</code>
-                    <span class="size">7.9 MB</span>
-                  </p>
-                </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.5.0_macos_x64.dmg" download>Download .dmg</a>
-              </li>
-            </ul>
-          </div>
-
-          <div class="os">
-            <header class="os-head">
-              <h2>Windows</h2>
-              <p>Windows 10 or 11, 64-bit</p>
-            </header>
-            <ul class="builds">
-              <li class="build">
-                <div class="build-copy">
-                  <p class="build-name">Windows <span class="arch">x86_64</span></p>
-                  <p class="build-meta">
-                    <code>nitrogen-llm_0.5.0_windows_x64.msi</code>
-                    <span class="size">8.5 MB</span>
-                  </p>
-                </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.5.0_windows_x64.msi" download>Download .msi</a>
-              </li>
-            </ul>
-          </div>
-
-          <div class="os">
-            <header class="os-head">
-              <h2>Linux</h2>
-              <p>Debian or Ubuntu, amd64 / arm64</p>
-            </header>
-            <ul class="builds">
-              <li class="build">
-                <div class="build-copy">
-                  <p class="build-name">Linux <span class="arch">x86_64</span></p>
-                  <p class="build-meta">
-                    <code>nitrogen-llm_0.5.0_linux_amd64.deb</code>
-                    <span class="size">8.2 MB</span>
-                  </p>
-                </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.5.0_linux_amd64.deb" download>Download .deb</a>
-              </li>
-              <li class="build">
-                <div class="build-copy">
-                  <p class="build-name">Linux <span class="arch">arm64</span></p>
-                  <p class="build-meta">
-                    <code>nitrogen-llm_0.5.0_linux_arm64.deb</code>
-                    <span class="size">7.7 MB</span>
-                  </p>
-                </div>
-                <a class="get" href="/downloads/nitrogen-llm_0.5.0_linux_arm64.deb" download>Download .deb</a>
-              </li>
-            </ul>
+        <section class="section" id="features" aria-labelledby="features-title">
+          <h2 id="features-title">What is Nitrogen?</h2>
+          <p class="section-lede">
+            Nitrogen LLM is a desktop app written in Rust. It supports Hugging Face models, other imported providers,
+            and self-imported local models, and runs them from the same window on macOS, Windows and Linux.
+          </p>
+          <ul class="star-list">
+            <li>
+              <b>Nitrogen Cloud 2.2.0.</b> A small gateway serving Hugging Face Inference Providers (with your Hugging
+              Face token), a free Hugging Face Spaces quota route (gpt-oss-20b on a public Space), providers you
+              import (OpenRouter, Groq, Google Gemini, Together, DeepSeek, Mistral, xAI, OpenAI, Fireworks, and the
+              free Pollinations tier), and a pool of Nitrogen apps that share self-imported models as
+              <code>local:&lt;name&gt;</code>. A pool host runs the shared imported file with its own engine. The
+              gateway lists and calls pool hosts only when <code>NITROGEN_CLOUD_KEY</code> is set.
+            </li>
+            <li>
+              <b>Import other providers.</b> Open Settings → Providers, pick a provider, and paste its API key. Nitrogen
+              checks the provider catalog through Nitrogen Cloud before saving. The key stays in your app-data folder
+              with owner-only permissions and is never shown again or sent anywhere except Nitrogen Cloud with your
+              requests for that provider's models. The free Pollinations tier needs no key.
+            </li>
+            <li>
+              <b>Free Hugging Face model route.</b> Hugging Face Inference Providers gives free accounts no inference
+              credits. Pick “Hugging Face Spaces (free quota)” in the model list instead: a public Space runs
+              openai/gpt-oss-20b on ZeroGPU with a free account's small daily quota (anonymous calls use a smaller
+              shared quota). The Space is community-hosted, so prompts go to that Space, and it does not support agent
+              tool calls. This route shortens input to about 8,000 characters, keeps the last 12 history messages and
+              caps replies at 512 tokens by default (or up to 2,048 when max_tokens asks). A fine-tune that Hugging Face
+              Inference Providers does not serve still cannot run through that backend; Nitrogen owns no GPUs.
+            </li>
+            <li>
+              <b>Agent mode, always on.</b> A cloud model uses tools on this computer inside a workspace you choose:
+              list files, read files, and write files only when you allow it. Add skills and optional Composio
+              integrations with your own key. There is no Agent toggle and no Agent button; Agent settings live under
+              Settings. Local models run plain chat without tools.
+            </li>
+            <li>
+              <b>Workforce mode.</b> Keep the same cloud model and switch between one agent (Individual) and a lead
+              plus role subagents (Workforce) in Agent settings. Built-in roles are Researcher, Builder and Reviewer;
+              custom roles can be added. Workers share the same workspace and permissions.
+            </li>
+            <li>
+              <b>In-process local engine.</b> Import GGUF and safetensors models and run them with candle on this
+              machine. A built-in SmolLM2 135M model downloads about 105 MB on its first run. An optional
+              OpenAI-compatible endpoint listens on <code>127.0.0.1</code>; set <code>NITROGEN_SERVER_KEY</code> (or a
+              <code>server.key</code> file) to require a bearer key, and with a key-protected Nitrogen Cloud
+              (<code>NITROGEN_CLOUD_KEY</code> set) it can share your imported models through the cloud pool.
+            </li>
+            <li>
+              <b>One models list for Hugging Face and your imported models.</b> The live public Hugging Face catalog
+              sits in the main models list together with the models you import. An imported model appears under
+              <b>Your models</b> with <b>Cloud</b> and <b>Local</b> buttons, so you pick it directly like any other
+              model. Cloud runs the shared imported file on a Nitrogen pool host when one shares the model
+              (preferred), otherwise a hosted model with the same name (the hosted copy runs, not your file), or
+              sends the Hugging Face repo id for a repo import. Local runs the file in-process with candle. Nitrogen
+              Cloud does not host or store local files, and the app never uploads them. After an import the models
+              list opens with the model name in the search box and the new row at the top. Search as you type, filter to GGUF, inspect files and tags, and
+              see how cloud mode will send the repo.
+            </li>
+            <li>
+              <b>Plain files, no account.</b> Chats and settings are JSON files in your app-data folder. No account, no
+              telemetry, no database. The app sets no limit on requests, tokens or chat history.
+            </li>
+            <li>
+              <b>OpenCode look.</b> The OpenCode fonts (OpenMono and Inter, SIL OFL), the OpenCode grey scale and
+              link blue, hairline borders and small radii, in light or dark.
+            </li>
+          </ul>
+          <div class="section-actions">
+            <a class="btn btn-solid" href="#downloads">Download <span aria-hidden="true">→</span></a>
+            <a class="btn btn-outline" href="#faq">Read the FAQ</a>
           </div>
         </section>
 
-        <section class="notes" aria-label="Install notes">
-          <article class="note">
-            <h2>First launch</h2>
-            <p>The macOS builds are ad-hoc signed but not notarized, and the Windows and Linux builds are unsigned, so the OS will show a warning the first time you open the app.</p>
-            <ul>
-              <li><strong>macOS:</strong> try to open the app, then go to System Settings → Privacy &amp; Security and click Open Anyway. On macOS 14 and older, right-click the app and choose Open. Later launches open normally. If macOS says the app is damaged and asks you to eject the disk image, that is a 0.4.0 or older DMG with the broken bundle signature; download the latest version.</li>
-              <li><strong>Windows:</strong> on the SmartScreen prompt, choose More info, then Run anyway.</li>
-              <li><strong>Linux:</strong> run <code>sudo apt install ./nitrogen-llm_0.5.0_linux_amd64.deb</code> (use the arm64 file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship. The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0 boards such as Raspberry Pi 4 may not run it.</li>
-            </ul>
-          </article>
-          <article class="note">
-            <h2>What is inside</h2>
-            <ul>
-              <li>Free keyless cloud routes: Kilo Gateway, OVHcloud AI Endpoints, and AI Horde, with automatic failover before the first token.</li>
-              <li>Agent mode: a cloud model uses workspace tools on your computer (list, read, and optionally write files), enabled skills, and Composio integration tools. Agent mode never downloads a model; local models stay plain chat without tools.</li>
-              <li>Workforce mode: keep the same chosen cloud model, and switch between Individual (one agent) and Workforce (a lead plus role subagents). Built-in roles are Researcher, Builder, and Reviewer; custom roles can be added in Workforce roles. The lead delegates with <code>delegate_task</code>, workers can ask the lead model a question with <code>ask_lead</code> and report back, and the lead writes the final answer. Subagents cannot delegate again and share the same workspace and permissions.</li>
-              <li>Skills: SKILL.md-compatible instructions stored in your app-data folder, with bundled starter skills and custom skills you can create, enable, or delete.</li>
-              <li>Composio integrations (bring your own key): connect apps through your own Composio account, enable toolkits for the agent, and connect accounts through Composio connect links. The key is stored only on your computer.</li>
-              <li>An in-process local engine with candle. GGUF and safetensors models, plus a built-in SmolLM2 135M model that downloads about 105 MB on its first run.</li>
-              <li>Hugging Face browser: searches the entire live public model catalog with no text-generation-only filter, optional GGUF-only filter, paged results with <strong>Load more</strong>, and a <strong>Refresh</strong> button in the search bar. Model import and an optional OpenAI-compatible endpoint on <code>127.0.0.1:11435</code> are built in. In local mode imported and Hub models run in-process; in cloud mode Nitrogen routes to a matching hosted model when a live provider lists one, and never uploads local files.</li>
-              <li>Chats and settings stored as plain JSON files in your app-data folder. No account, no telemetry, no database.</li>
-            </ul>
-          </article>
-          <article class="note">
-            <h2>Limits</h2>
-            <p>Nitrogen sets no limit on requests, output tokens, or chat history. Every cloud turn sends the full conversation, and the app never sets an output token cap: there is no token-cap setting, and saved limits are cleared.</p>
-            <p>The free cloud providers are shared services with their own rate limits, queues, and context windows. The local engine uses each model's own context window with no separate app-side token cap; when a chat is longer than the model's window, it drops the oldest tokens and says so in the app. Local model speed and memory use depend on your CPU, GPU, and RAM.</p>
-            <p>Agent mode needs a cloud model that supports tool calling and buffers each round. Workspace tools are limited to the folder you choose; file writes are off by default, and Nitrogen's own app data folder is always blocked. Composio is a third-party service with its own account, pricing, and limits; Nitrogen does not include a Composio key. Composio external actions are off by default (read-only-looking tools only) until you enable them in Agent settings. Nitrogen adds no app-side cap on agent rounds, tool calls, delegations, file size, skill text, or Composio output. The self-awareness prompt and a repeated-call reminder ask the model to check its progress and stop when it has enough, but they are not a guarantee: a model can still loop or over-delegate until you press Stop.</p>
-            <p>Workforce mode uses the same selected model for the lead and every role. Each delegation adds another model conversation on that route, so token use, latency and shared workspace or integration effects grow with the work. Roles only change prompt instructions; they are not separate models, sandboxes or accounts, and workers get the same permissions as the lead agent.</p>
-          </article>
+        <section class="section stats" aria-label="By the numbers">
+          <p class="stats-line">
+            Nitrogen Cloud reaches <b>Hugging Face</b>, a <b>free Hugging Face Space quota</b>, <b>imported providers</b>, and a <b>local pool</b>, with <b>0</b> Nitrogen accounts.
+          </p>
+          <div class="figs">
+            <figure>
+              <div class="fig-art fig-routes" aria-hidden="true">
+                <span>nitrogen-cloud</span>
+                <span class="fig-arrow">├─ hugging face inference</span>
+                <span class="fig-arrow">├─ free hf space · gpt-oss-20b</span>
+                <span class="fig-arrow">├─ imported providers</span>
+                <span class="fig-arrow">└─ pool · local:&lt;name&gt;</span>
+              </div>
+              <figcaption><b>Fig 1.</b> Four routes behind Nitrogen Cloud: Hugging Face Inference Providers with your token, a free Hugging Face Spaces quota, providers you import, and Nitrogen pool hosts sharing imported models.</figcaption>
+            </figure>
+            <figure>
+              <div class="fig-art fig-models" aria-hidden="true">
+                <span>HF catalog</span>
+                <span>your token</span>
+                <span>local weights</span>
+                <span>0 meters</span>
+              </div>
+              <figcaption><b>Fig 2.</b> Cloud chat uses your Hugging Face token; local models run on this machine.</figcaption>
+            </figure>
+            <figure>
+              <div class="fig-art fig-local" aria-hidden="true">
+                <span>[ local engine ]</span>
+                <span>GGUF · safetensors</span>
+                <span>105 MB built-in model</span>
+                <span>127.0.0.1:11435</span>
+              </div>
+              <figcaption><b>Fig 3.</b> A local fallback runs in-process and downloads only when you choose it.</figcaption>
+            </figure>
+          </div>
         </section>
 
-        <section class="verify" aria-label="Verify downloads">
+        <section class="section privacy">
+          <h2>Private by default</h2>
+          <p>
+            No Nitrogen account. No telemetry. No database. Cloud turns go to Nitrogen Cloud, which forwards them to
+            Hugging Face, the public Hugging Face Space, a provider you imported, or a pool host, and local models stay
+            on this computer. Imported provider keys and Composio keys stay in your app-data folder. Agent tools only
+            reach inside the workspace folder you choose; file writes are off by default, and Nitrogen's own app data
+            folder is always blocked.
+          </p>
+        </section>
+
+        <section class="section" id="hf-login" aria-labelledby="hf-login-title">
+          <h2 id="hf-login-title">Log in to Hugging Face</h2>
+          <p class="section-lede">
+            Cloud chat uses a <b>Fine-grained Inference token</b> from Hugging Face for Hugging Face Inference
+            Providers, and the same token also gives you the free Hugging Face Spaces quota. The token must have the
+            permission <b>Make calls to Inference Providers</b>. The Nitrogen app reads the token from
+            <code>HF_TOKEN</code>, <code>HUGGINGFACE_HUB_TOKEN</code>, or the login saved by
+            <code>hf auth login</code>. Follow these steps on the computer that runs Nitrogen.
+          </p>
+          <div class="guide">
+            <div class="guide-step">
+              <span class="guide-num">01</span>
+              <div>
+                <h3>Create a Fine-grained Inference token</h3>
+                <ol class="guide-list">
+                  <li>
+                    Sign in at
+                    <a href="https://huggingface.co/settings/tokens">huggingface.co/settings/tokens</a> and click
+                    <b>New token</b>.
+                  </li>
+                  <li>
+                    Set the token type to <b>Fine-grained</b>. Enter a name, for example <code>Nitrogen LLM</code>.
+                  </li>
+                  <li>
+                    Pick the <b>Inference</b> preset (token preset). Check the summary and make sure it includes
+                    <b>Make calls to Inference Providers</b>. If the preset turns on other permissions, pick
+                    <b>Custom</b> instead and tick only <b>Make calls to Inference Providers</b>. Do not pick
+                    Read-Only, Write, CI/CD, or Full Access.
+                  </li>
+                  <li>Click <b>Create token</b> and copy the token. Keep it private.</li>
+                </ol>
+                <p>
+                  Hugging Face Inference Providers uses your Hugging Face credits. If Hugging Face returns a 402 error,
+                  add a payment card or buy credits at
+                  <a href="https://huggingface.co/settings/billing/payment">huggingface.co/settings/billing/payment</a>.
+                  Free accounts get no Inference Providers credits. For a free route, pick
+                  <b>Hugging Face Spaces (free quota)</b> (gpt-oss-20b) in the model list instead: it uses your free
+                  account's daily ZeroGPU quota on a community-hosted public Space. The free Pollinations provider in
+                  Settings → Providers needs no key at all.
+                </p>
+              </div>
+            </div>
+            <div class="guide-step">
+              <span class="guide-num">02</span>
+              <div>
+                <h3>Install the Hugging Face CLI</h3>
+                <p>On macOS with Homebrew:</p>
+                <pre class="cmd"><code>brew install hf</code></pre>
+                <p>On macOS or Linux without Homebrew, use the standalone installer:</p>
+                <pre class="cmd"><code>curl -LsSf https://hf.co/cli/install.sh | bash</code></pre>
+                <p>Check that it works. This guide uses <code>hf</code> 2.8.0.</p>
+                <pre class="cmd"><code>hf version</code></pre>
+              </div>
+            </div>
+            <div class="guide-step">
+              <span class="guide-num">03</span>
+              <div>
+                <h3>Log in with the token</h3>
+                <pre class="cmd"><code>hf auth login</code></pre>
+                <p>
+                  When the CLI asks how to log in, choose <b>Paste an access token</b>. Paste the Fine-grained
+                  Inference token you created in step 1. The CLI saves the login in
+                  <code>~/.cache/huggingface/token</code> on macOS and Linux.
+                </p>
+                <p>If the token is in an environment variable, you can log in without the prompt:</p>
+                <pre class="cmd"><code>hf auth login --token "$HF_TOKEN"</code></pre>
+                <p>Check the login:</p>
+                <pre class="cmd"><code>hf auth whoami</code></pre>
+              </div>
+            </div>
+            <div class="guide-step">
+              <span class="guide-num">04</span>
+              <div>
+                <h3>Restart Nitrogen and send a cloud message</h3>
+                <p>
+                  Quit Nitrogen and open it again. Nitrogen reads the Hugging Face token when it starts. Then pick
+                  Nitrogen Cloud and send a message. The app sends the token only to Nitrogen Cloud. Nitrogen Cloud
+                  forwards it to Hugging Face for Inference Providers or to the Hugging Face Space with your quota
+                  header when you pick the free route.
+                </p>
+                <p>
+                  A 401 or 403 error means the token is wrong or does not have the inference permission. A 402 error
+                  means Hugging Face Inference Providers needs credits; the Auto route then tries the free Hugging Face
+                  Spaces quota automatically. If that quota is used up, wait for the daily reset or use another model.
+                </p>
+              </div>
+            </div>
+          </div>
+          <p class="guide-note">
+            Keep your token private. Do not paste it into chat, a code file, or a public page. To remove the saved
+            login, run <code>hf auth logout</code>. You can also set <code>HF_TOKEN</code> in the environment before
+            you open Nitrogen instead of using the CLI.
+          </p>
+        </section>
+
+        <section class="section" id="faq" aria-labelledby="faq-title">
+          <h2 id="faq-title">FAQ</h2>
+          <div class="faq">
+            <details>
+              <summary>How do I install Nitrogen?</summary>
+              <div class="faq-body">
+                <p>
+                  Pick your build in the <a href="#downloads">download box</a>. The macOS builds are ad-hoc signed but
+                  not notarized, and the Windows and Linux builds are unsigned, so the OS shows a warning the first
+                  time you open the app.
+                </p>
+                <ul>
+                  <li>
+                    <b>macOS:</b> try to open the app, then go to System Settings → Privacy &amp; Security and click
+                    Open Anyway. On macOS 14 and older, right-click the app and choose Open. Later launches open
+                    normally. If macOS says the app is damaged and asks you to eject the disk image, that is a 0.4.0 or
+                    older DMG with the broken bundle signature; download the latest version.
+                  </li>
+                  <li><b>Windows:</b> on the SmartScreen prompt, choose More info, then Run anyway.</li>
+                  <li>
+                    <b>Linux:</b> run <code>sudo apt install ./nitrogen-llm_0.5.0_linux_amd64.deb</code> (use the arm64
+                    file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship.
+                    The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0
+                    boards such as Raspberry Pi 4 may not run it.
+                  </li>
+                </ul>
+              </div>
+            </details>
+            <details>
+              <summary>How do I log in to Hugging Face?</summary>
+              <div class="faq-body">
+                <p>
+                  Make a <b>Fine-grained Inference token</b> at
+                  <a href="https://huggingface.co/settings/tokens">huggingface.co/settings/tokens</a> with the
+                  permission <b>Make calls to Inference Providers</b>. Then install the Hugging Face CLI with
+                  <code>brew install hf</code> (or the standalone installer on macOS and Linux), run
+                  <code>hf auth login</code>, and choose <b>Paste an access token</b>. Check it with
+                  <code>hf auth whoami</code>, then quit and reopen Nitrogen so the app reads the saved token. See the
+                  <a href="#hf-login">full login guide</a> for each step.
+                </p>
+              </div>
+            </details>
+            <details>
+              <summary>Which models work in cloud mode?</summary>
+              <div class="faq-body">
+                <p>
+                  Hugging Face models and repo ids go through Nitrogen Cloud to Hugging Face Inference Providers, or
+                  to the free Hugging Face Spaces quota route (gpt-oss-20b) when you pick it or when Inference
+                  Providers has no credits. Cloud chat needs a Hugging Face token: set <code>HF_TOKEN</code> on this
+                  computer, or log in with <code>hf auth login</code>. A fine-tune that Hugging Face Inference
+                  Providers does not serve cannot run through that backend, because Nitrogen owns no GPUs; the gateway
+                  returns Hugging Face's error. You can also import OpenRouter, Groq, Google Gemini, Together,
+                  DeepSeek, Mistral, xAI, OpenAI, Fireworks, or the free Pollinations tier in Settings →
+                  Providers. Your own imported models appear in the models list with Cloud and Local buttons. Local
+                  runs the file on this machine. Cloud routes through Nitrogen Cloud when it has a route for the
+                  model: a pool host that shares this model
+                  (<code>local:&lt;name&gt;</code>, which runs the shared imported file; your own file when you share
+                  it), a hosted Hugging Face model with the same name (which runs the hosted copy, not your file), or
+                  the Hugging Face repo id the model was imported from. Pool hosts are used only when the gateway has
+                  <code>NITROGEN_CLOUD_KEY</code> set. Nitrogen Cloud does not store local files and Vercel has no GPU,
+                  and the app never uploads your local files.
+                </p>
+              </div>
+            </details>
+            <details>
+              <summary>Does Agent mode need a key or a local model?</summary>
+              <div class="faq-body">
+                <p>
+                  Agent mode is always on and cannot be turned off. It needs a cloud model that supports tool calling.
+                  The model runs in the cloud and its tools run here on your computer inside the workspace folder you
+                  choose: list files, read files, and write files only when you enable Allow file writes. Enabled skills
+                  add reusable instructions; optional Composio integrations use your own Composio key. Local models
+                  cannot use agent tools and run plain chat. Agent settings open from Settings → Agent.
+                </p>
+              </div>
+            </details>
+            <details>
+              <summary>What are the limits?</summary>
+              <div class="faq-body">
+                <p>
+                  Nitrogen sets no limit on requests, output tokens or chat history. Every cloud turn sends the full
+                  conversation, and the app never sets an output token cap. Hugging Face Inference Providers sets rate
+                  limits and uses your Hugging Face account and credits; its catalog and free tier can change. The free
+                  Hugging Face Spaces route uses a community-hosted public Space and your free account's small daily
+                  ZeroGPU quota (Reset 24 hours after first use); it shortens input to about 8,000 characters, keeps
+                  the last 12 history messages, caps replies at 512 tokens by default (up to 2,048 with max_tokens),
+                  may be busy or change without notice, and does not support agent tool calls. Imported providers set their own rate limits, free tiers and bills;
+                  Pollinations' free anonymous tier allows about 100 replies a day per IP, one at a time. Pool models
+                  run only while their host Nitrogen app is online. Nitrogen Cloud runs on a Vercel Hobby function, so
+                  each request must finish within roughly 300 seconds; Vercel serverless cannot host GPU inference.
+                  The local engine uses each model's own context window; when a chat is longer, it drops the oldest
+                  tokens and says so. Local speed and memory use depend on your CPU, GPU and RAM.
+                </p>
+                <p>
+                  Agent mode buffers each round, so replies are not streamed token by token. Intermediate tool messages
+                  are not saved in chat history. There is no app-side cap on agent rounds, tool calls, delegations, file
+                  size, skill text or Composio output: a model can loop or over-delegate until you press Stop. Workforce
+                  mode uses the same selected model for the lead and every role, and each delegation adds another model
+                  conversation, so token use, latency and shared workspace effects grow with the work. Roles only
+                  change instructions; they are not separate models, sandboxes or accounts.
+                </p>
+              </div>
+            </details>
+            <details>
+              <summary>Where are my chats and settings kept?</summary>
+              <div class="faq-body">
+                <p>
+                  As plain JSON files in your app-data folder. Composio keys and imported provider API keys stay on
+                  this computer (imported provider keys are in <code>providers.json</code>, owner-only permissions on
+                  Unix). There is no Nitrogen account, no telemetry and no database. The local OpenAI-compatible
+                  endpoint binds to loopback only; set <code>NITROGEN_SERVER_KEY</code> or create a
+                  <code>server.key</code> file to require a bearer key. A gateway key can live in
+                  <code>NITROGEN_CLOUD_KEY</code> or a <code>cloud.key</code> file.
+                </p>
+              </div>
+            </details>
+            <details>
+              <summary>How do I verify a download?</summary>
+              <div class="faq-body">
+                <p>
+                  Compare the checksum of your downloaded file with the value in <a href="#checksums">SHA-256
+                  checksums</a> below. On macOS use <code>shasum -a 256 &lt;file&gt;</code>; on Windows use
+                  <code>certutil -hashfile &lt;file&gt; SHA256</code>; on Linux use
+                  <code>sha256sum &lt;file&gt;</code>.
+                </p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section verify" id="checksums" aria-label="SHA-256 checksums">
           <details>
             <summary>SHA-256 checksums</summary>
-            <p class="verify-intro">
-              Compare the checksum of your downloaded file against the value here. On macOS use
-              <code>shasum -a 256 &lt;file&gt;</code>; on Windows use
-              <code>certutil -hashfile &lt;file&gt; SHA256</code>; on Linux use
-              <code>sha256sum &lt;file&gt;</code>.
-            </p>
-            <ul class="sums">
-              <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.5.0_macos_aarch64.dmg</span>
-                <span class="sum-hash">14a77db627411f470c81e4dec91aae78f89608df6405858952ad943a9db33a38</span>
-              </li>
-              <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.5.0_macos_x64.dmg</span>
-                <span class="sum-hash">fca2502cbc6ba120adf4091185d58e669c5fb572bcf5728b16add76f350cf175</span>
-              </li>
-              <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.5.0_windows_x64.msi</span>
-                <span class="sum-hash">2a01543f04395a13f0190c63180fc1a9c90a1deb08fe418165e30ef820d6fc7f</span>
-              </li>
-              <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.5.0_linux_amd64.deb</span>
-                <span class="sum-hash">357bd9842f9c14644db079d842d7c85d5b907b2ca404164d4a3695a07c681e9f</span>
-              </li>
-              <li class="sum">
-                <span class="sum-file">nitrogen-llm_0.5.0_linux_arm64.deb</span>
-                <span class="sum-hash">e346e07efd2c5a75193b6f382eca39d35fb9121e28fb7e9af71ed9be06598c6e</span>
-              </li>
-            </ul>
+            <div class="faq-body">
+              <p class="verify-intro">
+                Compare the checksum of your downloaded file against the value here. On macOS use
+                <code>shasum -a 256 &lt;file&gt;</code>; on Windows use
+                <code>certutil -hashfile &lt;file&gt; SHA256</code>; on Linux use
+                <code>sha256sum &lt;file&gt;</code>.
+              </p>
+              <ul class="sums">
+                <li class="sum">
+                  <span class="sum-file">nitrogen-llm_0.10.0_macos_aarch64.dmg</span>
+                  <span class="sum-hash">bf05bf2278a5ee8dd61edb83a38e5fe7fe268aa4c7b3b514f05a15231dede6cf</span>
+                </li>
+                <li class="sum">
+                  <span class="sum-file">nitrogen-llm_0.10.0_macos_x64.dmg</span>
+                  <span class="sum-hash">036f8ba4c5d0e63d10a288612db056bdbb36f46b4db7ce895084c9317d4b8531</span>
+                </li>
+                <li class="sum">
+                  <span class="sum-file">nitrogen-llm_0.5.0_windows_x64.msi</span>
+                  <span class="sum-hash">2a01543f04395a13f0190c63180fc1a9c90a1deb08fe418165e30ef820d6fc7f</span>
+                </li>
+                <li class="sum">
+                  <span class="sum-file">nitrogen-llm_0.5.0_linux_amd64.deb</span>
+                  <span class="sum-hash">357bd9842f9c14644db079d842d7c85d5b907b2ca404164d4a3695a07c681e9f</span>
+                </li>
+                <li class="sum">
+                  <span class="sum-file">nitrogen-llm_0.5.0_linux_arm64.deb</span>
+                  <span class="sum-hash">e346e07efd2c5a75193b6f382eca39d35fb9121e28fb7e9af71ed9be06598c6e</span>
+                </li>
+              </ul>
+            </div>
           </details>
         </section>
       </main>
 
-      <footer class="footer">
-        <p>Nitrogen LLM v0.5.0 · MIT licence · Built with Rust, Tauri, and Leptos.</p>
-        <p>No Nitrogen account. No key needed for cloud chat. No telemetry.</p>
+      <footer class="site-foot">
+        <div class="foot-links">
+          <a href="#downloads">Downloads</a>
+          <a href="#hf-login">HF login</a>
+          <a href="#features">Features</a>
+          <a href="#faq">FAQ</a>
+          <a href="#checksums">Checksums</a>
+        </div>
+        <p>© 2026 Nitrogen LLM · MIT licence · Built with Rust, Tauri and Leptos.</p>
+        <p class="foot-note">No Nitrogen account. Cloud chat uses your Hugging Face token or an imported provider key. No telemetry.</p>
       </footer>
     </div>
   </body>
