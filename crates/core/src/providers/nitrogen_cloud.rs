@@ -64,9 +64,14 @@ fn discover_hf_token() -> Option<String> {
             }
         }
     }
+    // Windows sets USERPROFILE rather than HOME, so check both.
     let root = std::env::var_os("HF_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache").join("huggingface")))?;
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".cache").join("huggingface"))
+        })?;
     let raw = std::fs::read_to_string(root.join("token")).ok()?;
     clean_token(&raw)
 }

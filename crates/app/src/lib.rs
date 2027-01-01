@@ -982,8 +982,10 @@ pub fn run() {
     let app = builder
         .build(tauri::generate_context!())
         .expect("Nitrogen LLM could not start its window");
+    #[cfg(target_os = "macos")]
     app.run(|app, event| {
         // Clicking the Dock icon while the window is hidden (endpoint on) brings it back.
+        // RunEvent::Reopen only exists on macOS.
         if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -991,6 +993,8 @@ pub fn run() {
             }
         }
     });
+    #[cfg(not(target_os = "macos"))]
+    app.run(|_, _| {});
 }
 
 fn path_strings(paths: &[PathBuf]) -> Vec<String> {
