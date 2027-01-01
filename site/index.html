@@ -34,7 +34,7 @@
 
       <main>
         <section class="hero" aria-labelledby="title">
-          <p class="eyebrow">Desktop app · macOS v0.10.0 · Windows and Linux v0.5.0</p>
+          <p class="eyebrow">Desktop app · v0.10.0 for macOS, Windows and Linux</p>
           <h1 id="title">Hugging Face, other providers, and local models in one window.</h1>
           <p class="sub">
             Chat with Hugging Face models through Nitrogen Cloud, including a free Hugging Face Spaces quota. Import other providers with your own key, or run your own GGUF and safetensors models in-process. No account. No meter.
@@ -74,34 +74,34 @@
               </div>
               <div class="install-panel panel-win" role="tabpanel">
                 <div class="install-file">
-                  <code>nitrogen-llm_0.5.0_windows_x64.msi</code>
-                  <span class="size">8.5 MB</span>
-                  <span class="os-note">Windows 10 or 11 · 64-bit · v0.5.0 build</span>
+                  <code>nitrogen-llm_0.10.0_windows_x64.msi</code>
+                  <span class="size">8.7 MB</span>
+                  <span class="os-note">Windows 10 or 11 · 64-bit · v0.10.0 build</span>
                 </div>
-                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.5.0_windows_x64.msi" download>Download .msi</a>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.10.0_windows_x64.msi" download>Download .msi</a>
               </div>
               <div class="install-panel panel-linux-x64" role="tabpanel">
                 <div class="install-file">
-                  <code>nitrogen-llm_0.5.0_linux_amd64.deb</code>
-                  <span class="size">8.2 MB</span>
-                  <span class="os-note">Debian or Ubuntu · amd64 · v0.5.0 build</span>
+                  <code>nitrogen-llm_0.10.0_linux_amd64.deb</code>
+                  <span class="size">8.4 MB</span>
+                  <span class="os-note">Debian or Ubuntu · amd64 · v0.10.0 build</span>
                 </div>
-                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.5.0_linux_amd64.deb" download>Download .deb</a>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.10.0_linux_amd64.deb" download>Download .deb</a>
               </div>
               <div class="install-panel panel-linux-arm" role="tabpanel">
                 <div class="install-file">
-                  <code>nitrogen-llm_0.5.0_linux_arm64.deb</code>
-                  <span class="size">7.7 MB</span>
-                  <span class="os-note">Debian or Ubuntu · arm64 · v0.5.0 build</span>
+                  <code>nitrogen-llm_0.10.0_linux_arm64.deb</code>
+                  <span class="size">7.9 MB</span>
+                  <span class="os-note">Debian or Ubuntu · arm64 · v0.10.0 build</span>
                 </div>
-                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.5.0_linux_arm64.deb" download>Download .deb</a>
+                <a class="btn btn-solid" href="/downloads/nitrogen-llm_0.10.0_linux_arm64.deb" download>Download .deb</a>
               </div>
             </div>
           </div>
 
           <p class="install-note">
             Direct downloads. Free and open source under the MIT licence. <a href="#checksums">Verify a download</a>.
-            macOS installers are 0.10.0. Windows and Linux installers are still 0.5.0 until the next tagged release build runs.
+            All installers are v0.10.0.
             New in 0.10.0: imported models can run your own file in cloud mode. Imported models sit in the models list with Cloud and Local buttons. Nitrogen Cloud 2.2.0 routes a shared imported model (local:&lt;name&gt;) to the Nitrogen pool host that shares it, and that host runs the shared file with its own engine. A pool match is preferred over a hosted model with the same name. The file stays on the pool host and is not uploaded to Nitrogen Cloud; Vercel has no GPU. Pool hosts are used only when the gateway has NITROGEN_CLOUD_KEY set, and the app reads that key from its environment or a cloud.key file. The local endpoint lists imported models by name and reads its bearer key from NITROGEN_SERVER_KEY or a server.key file.
           </p>
         </section>
@@ -401,7 +401,7 @@
                   </li>
                   <li><b>Windows:</b> on the SmartScreen prompt, choose More info, then Run anyway.</li>
                   <li>
-                    <b>Linux:</b> run <code>sudo apt install ./nitrogen-llm_0.5.0_linux_amd64.deb</code> (use the arm64
+                    <b>Linux:</b> run <code>sudo apt install ./nitrogen-llm_0.10.0_linux_amd64.deb</code> (use the arm64
                     file on arm64 systems). The app needs WebKitGTK 4.1 and GTK 3, which Ubuntu 22.04 and newer ship.
                     The arm64 build needs a CPU with ARMv8.2 FP16, such as Raspberry Pi 5 or Graviton; older ARMv8.0
                     boards such as Raspberry Pi 4 may not run it.
@@ -531,16 +531,16 @@
                   <span class="sum-hash">036f8ba4c5d0e63d10a288612db056bdbb36f46b4db7ce895084c9317d4b8531</span>
                 </li>
                 <li class="sum">
-                  <span class="sum-file">nitrogen-llm_0.5.0_windows_x64.msi</span>
-                  <span class="sum-hash">2a01543f04395a13f0190c63180fc1a9c90a1deb08fe418165e30ef820d6fc7f</span>
+                  <span class="sum-file">nitrogen-llm_0.10.0_windows_x64.msi</span>
+                  <span class="sum-hash">9b4c8fb0acf288e5e1b360002d92a508b2c9f609905bafdea4c4071389c997f5</span>
                 </li>
                 <li class="sum">
-                  <span class="sum-file">nitrogen-llm_0.5.0_linux_amd64.deb</span>
-                  <span class="sum-hash">357bd9842f9c14644db079d842d7c85d5b907b2ca404164d4a3695a07c681e9f</span>
+                  <span class="sum-file">nitrogen-llm_0.10.0_linux_amd64.deb</span>
+                  <span class="sum-hash">724b581aabbacfba654b7173f92a624361b37b6ec8c4945d1644a5640814482c</span>
                 </li>
                 <li class="sum">
-                  <span class="sum-file">nitrogen-llm_0.5.0_linux_arm64.deb</span>
-                  <span class="sum-hash">e346e07efd2c5a75193b6f382eca39d35fb9121e28fb7e9af71ed9be06598c6e</span>
+                  <span class="sum-file">nitrogen-llm_0.10.0_linux_arm64.deb</span>
+                  <span class="sum-hash">908320ebf51ff88234ea43c099b17eab4f0afec5c6f267206de341c2b2e407ad</span>
                 </li>
               </ul>
             </div>

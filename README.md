@@ -25,7 +25,7 @@ The whole codebase is Rust: [Tauri 2](https://tauri.app) shell, [Leptos 0.8](htt
 
 ## Install
 
-Current release: **0.10.0** (macOS installers on the download page; Windows and Linux installers are from 0.5.0 until the next tagged release build runs). Prebuilt installers for tagged releases are built by `.github/workflows/release.yml` and published on the download page at **https://nitrogen-llm.vercel.app** and on the GitHub Releases page:
+Current release: **0.10.0**. Prebuilt installers for tagged releases are built by `.github/workflows/release.yml` and published on the download page at **https://nitrogen-llm.vercel.app** and on the GitHub Releases page:
 
 | OS | Architectures | Artifact |
 | --- | --- | --- |
